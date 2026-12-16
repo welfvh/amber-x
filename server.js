@@ -680,7 +680,9 @@ const server = http.createServer(async (req, res) => {
     // Stats bar of the feed tab: 2 X reads per live fetch, so cached like the
     // mine feed (15 min, dropped by a post, ?refresh=1 forces).
     if (req.method === 'GET' && path === '/stats') {
-      const data = await cachedFeed('stats', 15, params.refresh, () => vpsRequest('GET', '/stats'));
+      const data = await cachedFeed('stats', 15, params.refresh, () =>
+        vpsRequest('GET', `/stats${params.refresh ? '?refresh=1' : ''}`),
+      );
       return send(res, 200, data);
     }
 
@@ -700,7 +702,7 @@ const server = http.createServer(async (req, res) => {
     // GET /feeds/mine?sort=top|recent — own tweets, cached 15 min
     if (req.method === 'GET' && path === '/feeds/mine') {
       const data = await cachedFeed('mine', 15, params.refresh, async () => {
-        const d = await vpsRequest('GET', '/tweets?count=100');
+        const d = await vpsRequest('GET', `/tweets?count=100${params.refresh ? '&refresh=1' : ''}`);
         // Persist into tweets_cache for analytics history
         for (const t of d.tweets || []) {
           stmts.upsertTweetCache.run(String(t.id), t.text, JSON.stringify(t.metrics), t.created_at);
@@ -716,7 +718,9 @@ const server = http.createServer(async (req, res) => {
 
     // GET /feeds/replies — mentions inbox with local done-toggle, cached 10 min
     if (req.method === 'GET' && path === '/feeds/replies') {
-      const data = await cachedFeed('replies', 10, params.refresh, () => vpsRequest('GET', '/activity?count=50'));
+      const data = await cachedFeed('replies', 10, params.refresh, () =>
+        vpsRequest('GET', `/activity?count=50${params.refresh ? '&refresh=1' : ''}`),
+      );
       const done = new Set(stmts.listRepliesDone.all().map(r => r.tweet_id));
       const mentions = (data.mentions || []).map(m => ({ ...m, done: done.has(String(m.id)) }));
       return send(res, 200, { ...data, mentions });
@@ -771,7 +775,7 @@ const server = http.createServer(async (req, res) => {
         for (const kw of keywords) {
           try {
             const q = encodeURIComponent(`${kw} -is:retweet`);
-            const d = await vpsRequest('GET', `/search?q=${q}&count=25`);
+            const d = await vpsRequest('GET', `/search?q=${q}&count=25${params.refresh ? '&refresh=1' : ''}`);
             for (const t of d.tweets || []) {
               if (!seen.has(String(t.id))) seen.set(String(t.id), { ...t, matched_keyword: kw });
             }
