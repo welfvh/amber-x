@@ -15,11 +15,11 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync, unlinkSync, createR
 import { resolve, dirname, extname, join, basename } from 'path';
 import { fileURLToPath } from 'url';
 import { execSync, spawn } from 'child_process';
-import { randomUUID, timingSafeEqual } from 'crypto';
+import { randomUUID } from 'crypto';
 import Database from 'better-sqlite3';
-import { LoginLimiter, readLoginPassword } from './login.js';
 
 const PORT = parseInt(process.env.PORT || '3131', 10);
+const HOST = process.env.HOST || '127.0.0.1';
 const __dir = dirname(fileURLToPath(import.meta.url));
 const VPS_HOST = 'root@162.55.60.42';
 const VPS_PORT = 8142;
@@ -40,9 +40,11 @@ if (!VPS_AUTH_TOKEN) {
 }
 
 // ── UI auth gate (public deploys only) ──────────────────────
-// Active when XVP_UI_PASSWORD is set (x.welf.ai). Local Mac runs skip it.
+// Active when XVP_UI_PASSWORD / VH_SSO_ENABLED=1 is set (x.welf.ai) or behind
+// a reverse proxy (X-Forwarded-Host). Direct local Mac runs skip it.
 const UI_PASSWORD = process.env.XVP_UI_PASSWORD || '';
-const loginLimiter = new LoginLimiter();
+const UI_AUTH_REQUIRED = Boolean(UI_PASSWORD || process.env.VH_SSO_ENABLED === '1');
+const SSO_ALLOWED_EMAILS = new Set(['w@welf.co', 'welf@vonhoeren.de']);
 
 // ── ensure directories ──────────────────────────────────────
 
@@ -321,58 +323,21 @@ const sessStmts = {
   del: db.prepare('DELETE FROM ui_sessions WHERE token = ?'),
 };
 
-// Login-limiter key. x.welf.ai is DNS-only: Caddy on this host is the only
-// proxy, and it writes the TCP peer into X-Forwarded-For as the LAST entry.
-// Every other header value (cf-connecting-ip, earlier XFF entries) comes from
-// the caller, so only a loopback peer may name the client.
-function clientIp(req) {
-  const peer = req.socket.remoteAddress || 'unknown';
-  const viaLocalProxy = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(peer);
-  const xff = req.headers['x-forwarded-for'];
-  return viaLocalProxy && xff ? xff.toString().split(',').pop().trim() : peer;
+function isLoopback(req) {
+  const peer = req.socket?.remoteAddress || '';
+  return peer === '127.0.0.1' || peer === '::1' || peer === '::ffff:127.0.0.1';
 }
 
-function isAuthed(req) {
-  const cookie = req.headers.cookie || '';
-  const m = cookie.match(/(?:^|;\s*)xvp_session=([a-f0-9-]+)/);
-  return !!(m && sessStmts.get.get(m[1]));
+function isSsoAuthed(req) {
+  if (!isLoopback(req)) return false;
+  const raw = req.headers['x-auth-email'];
+  if (typeof raw !== 'string') return false;
+  return SSO_ALLOWED_EMAILS.has(raw.trim().toLowerCase());
 }
 
-function passwordMatches(submitted) {
-  const a = Buffer.from(submitted || '');
-  const b = Buffer.from(UI_PASSWORD);
-  return a.length === b.length && timingSafeEqual(a, b);
+function requiresUiAuth(req) {
+  return UI_AUTH_REQUIRED || Boolean(req.headers['x-forwarded-host']);
 }
-
-const LOGIN_HTML = `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex,nofollow">
-<title>x.welf.ai — sign in</title><style>
-*{margin:0;padding:0;box-sizing:border-box}html,body{height:100%}
-body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;background:#f7f9f9;color:#0f1419;display:grid;place-items:center;padding:1rem}
-@media (prefers-color-scheme:dark){body{background:#000;color:#e7e9ea}.card{background:#000!important;border:1px solid #2f3336}}
-.card{background:#fff;border-radius:16px;padding:2rem;width:100%;max-width:360px;box-shadow:0 1px 3px rgba(0,0,0,.04),0 8px 32px rgba(0,0,0,.04)}
-h1{font-size:1.25rem;font-weight:700;margin-bottom:.25rem}.sub{font-size:.875rem;color:#536471;margin-bottom:1.5rem}
-input{width:100%;padding:.75rem 1rem;font-size:1rem;border:1px solid #cfd9de;border-radius:8px;margin-bottom:1rem;background:transparent;color:inherit}
-input:focus{outline:2px solid #1d9bf0;border-color:transparent}
-button{width:100%;padding:.75rem;font-size:1rem;font-weight:700;color:#fff;background:#0f1419;border:none;border-radius:9999px;cursor:pointer}
-@media (prefers-color-scheme:dark){button{background:#eff3f4;color:#0f1419}}
-.err{color:#f4212e;font-size:.875rem;margin-bottom:1rem;display:none}</style></head><body>
-<div class="card"><h1>𝕏 x.welf.ai</h1><div class="sub">Content studio — sign in</div>
-<div class="err" id="err">Wrong password</div>
-<form id="f"><input type="password" id="pw" placeholder="Password" autofocus autocomplete="current-password">
-<button type="submit">Sign in</button></form></div>
-<script>
-document.getElementById('f').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const err = document.getElementById('err');
-  try {
-    const r = await fetch('/login', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:document.getElementById('pw').value})});
-    if (r.ok) { location.href = '/'; return; }
-    err.textContent = r.status === 429 ? 'Too many attempts. Try again in ' + (r.headers.get('Retry-After') || '60') + ' seconds.' : r.status === 401 ? 'Wrong password' : 'Sign-in failed. Check your password and try again.';
-  } catch { err.textContent = 'Connection failed. Your password is still in the field. Try again.'; }
-  err.style.display = 'block';
-});
-</script></body></html>`;
 
 // ── routes ──────────────────────────────────────────────────
 
@@ -382,58 +347,38 @@ const server = http.createServer(async (req, res) => {
   const { path, params } = parseRoute(req.url);
 
   try {
-    // ── auth gate (only when XVP_UI_PASSWORD is set) ──────
-    if (UI_PASSWORD) {
+    // ── auth gate (production / proxied deploys via Caddy + vh-auth-gate SSO) ──
+    if (requiresUiAuth(req)) {
       if (path === '/login' && req.method === 'GET') {
-        res.writeHead(200, { 'Content-Type': 'text/html' });
-        res.end(LOGIN_HTML);
+        res.writeHead(302, { Location: '/__sso/login', 'Cache-Control': 'no-store' });
+        res.end();
         return;
       }
       if (path === '/login' && req.method === 'POST') {
-        const ip = clientIp(req);
         res.setHeader('Cache-Control', 'no-store');
-        const retryAfter = loginLimiter.reserve(ip);
-        if (retryAfter) {
-          res.setHeader('Retry-After', String(retryAfter));
-          res.setHeader('Connection', 'close');
-          return send(res, 429, { error: 'too_many_attempts' });
-        }
-        let password;
-        try { password = await readLoginPassword(req); }
-        catch {
-          res.setHeader('Connection', 'close');
-          return send(res, 400, { error: 'invalid_request' });
-        }
-        await new Promise(r => setTimeout(r, 250)); // slow brute force
-        if (!passwordMatches(password)) {
-          return send(res, 401, { error: 'invalid_credentials' });
-        }
-        const token = randomUUID().replace(/-/g, '') + randomUUID().replace(/-/g, '');
-        sessStmts.put.run(token);
-        loginLimiter.reset(ip);
-        cors(res);
-        res.writeHead(200, {
-          'Content-Type': 'application/json',
-          'Set-Cookie': `xvp_session=${token}; HttpOnly; Secure; SameSite=Lax; Max-Age=2592000; Path=/`,
-        });
-        res.end(JSON.stringify({ ok: true }));
-        return;
+        return send(res, 410, { error: 'password_login_disabled', login_url: '/__sso/login' });
       }
-      if (path === '/logout' && req.method === 'POST') {
+      if (path === '/logout' && (req.method === 'GET' || req.method === 'POST')) {
         const m = (req.headers.cookie || '').match(/(?:^|;\s*)xvp_session=([a-f0-9-]+)/);
         if (m) sessStmts.del.run(m[1]);
-        cors(res);
-        res.writeHead(200, { 'Content-Type': 'application/json', 'Set-Cookie': 'xvp_session=; Max-Age=0; Path=/' });
-        res.end(JSON.stringify({ ok: true }));
-        return;
-      }
-      if (!isAuthed(req)) {
-        if (req.method === 'GET' && (path === '/' || path === '/index.html')) {
-          res.writeHead(302, { Location: '/login' });
+        const clearCookie = 'xvp_session=; HttpOnly; Secure; SameSite=Lax; Max-Age=0; Path=/';
+        if (req.method === 'GET') {
+          res.writeHead(302, { Location: '/__sso/logout', 'Cache-Control': 'no-store', 'Set-Cookie': clearCookie });
           res.end();
           return;
         }
-        return send(res, 401, { error: 'unauthorized' });
+        cors(res);
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Set-Cookie': clearCookie });
+        res.end(JSON.stringify({ ok: true, redirect_to: '/__sso/logout' }));
+        return;
+      }
+      if (!isSsoAuthed(req)) {
+        if (req.method === 'GET' && (path === '/' || path === '/index.html')) {
+          res.writeHead(302, { Location: '/__sso/login', 'Cache-Control': 'no-store' });
+          res.end();
+          return;
+        }
+        return send(res, 401, { error: 'unauthorized', login_url: '/__sso/login' });
       }
     }
 
@@ -1006,8 +951,8 @@ const server = http.createServer(async (req, res) => {
 
 if (process.env.NO_TUNNEL !== '1') startTunnel(); // NO_TUNNEL=1 for dev instances (prod already tunnels :8142)
 
-server.listen(PORT, () => {
-  console.log(`x-vibepoastry → http://localhost:${PORT}`);
+server.listen(PORT, HOST, () => {
+  console.log(`x-vibepoastry → http://${HOST}:${PORT}`);
   console.log(`Data: ${DATA_DIR}`);
 });
 
