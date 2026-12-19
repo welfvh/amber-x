@@ -11,8 +11,8 @@
  */
 
 import http from 'http';
-import { readFileSync, writeFileSync, mkdirSync, existsSync, unlinkSync, createReadStream, statSync } from 'fs';
-import { resolve, dirname, extname, join, basename } from 'path';
+import { readFileSync, writeFileSync, mkdirSync, existsSync, unlinkSync, createReadStream, statSync, realpathSync } from 'fs';
+import { resolve, dirname, extname, join, basename, sep } from 'path';
 import { fileURLToPath } from 'url';
 import { execSync, spawn } from 'child_process';
 import { randomUUID } from 'crypto';
@@ -260,39 +260,108 @@ async function uploadMediaToVPS(filePath) {
 
 // ── HTTP helpers ────────────────────────────────────────────
 
-function cors(res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+const ALLOWED_ORIGINS = new Set([
+  `http://127.0.0.1:${PORT}`,
+  `http://localhost:${PORT}`,
+]);
+const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_MULTIPART_BYTES = 25 * 1024 * 1024;
+const ALLOWED_MEDIA_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.mp4', '.mov', '.m4v']);
+const ALLOWED_ASSET_EXTS = new Set([...ALLOWED_MEDIA_EXTS, '.txt', '.md']);
+const SAFE_INLINE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+const INLINE_IMG_EXT = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+};
+
+function httpError(status, message) {
+  const err = new Error(message);
+  err.status = status;
+  return err;
 }
 
-function send(res, code, body) {
-  cors(res);
+function clampCount(raw, fallback = 20, min = 5, max = 100) {
+  const n = Number.parseInt(String(raw ?? ''), 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function setSecurityHeaders(res, { api = false } = {}) {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  if (api) res.setHeader('Cache-Control', 'no-store');
+}
+
+function cors(req, res) {
+  res.setHeader('Vary', 'Origin');
+  const origin = req.headers.origin;
+  if (typeof origin === 'string' && ALLOWED_ORIGINS.has(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  }
+}
+
+function send(req, res, code, body) {
+  cors(req, res);
+  setSecurityHeaders(res, { api: true });
   res.writeHead(code, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify(body));
 }
 
-function readBody(req) {
+function readRawBounded(req, limit) {
   return new Promise((resolve, reject) => {
+    const contentLength = req.headers['content-length'];
+    if (contentLength !== undefined) {
+      const declared = Number(contentLength);
+      if (!Number.isFinite(declared) || declared < 0 || declared > limit) {
+        req.resume();
+        return reject(httpError(413, 'Payload too large'));
+      }
+    }
     const chunks = [];
-    req.on('data', c => chunks.push(c));
-    req.on('end', () => {
-      const raw = Buffer.concat(chunks).toString();
-      if (!raw) return resolve({});
-      try { resolve(JSON.parse(raw)); }
-      catch { reject(new Error('Bad JSON')); }
-    });
-    req.on('error', reject);
+    let total = 0;
+    let done = false;
+    const fail = (err) => {
+      if (done) return;
+      done = true;
+      req.removeListener('data', onData);
+      req.removeListener('end', onEnd);
+      req.removeListener('error', onError);
+      req.resume();
+      reject(err);
+    };
+    const onData = (c) => {
+      total += c.length;
+      if (total > limit) return fail(httpError(413, 'Payload too large'));
+      chunks.push(c);
+    };
+    const onEnd = () => {
+      if (done) return;
+      done = true;
+      resolve(Buffer.concat(chunks));
+    };
+    const onError = (err) => fail(err);
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
   });
 }
 
+async function readBody(req) {
+  const buf = await readRawBounded(req, MAX_BODY_BYTES);
+  const raw = buf.toString();
+  if (!raw) return {};
+  try { return JSON.parse(raw); }
+  catch { throw httpError(400, 'Bad JSON'); }
+}
+
 function readMultipart(req) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    req.on('data', c => chunks.push(c));
-    req.on('end', () => resolve(Buffer.concat(chunks)));
-    req.on('error', reject);
-  });
+  return readRawBounded(req, MAX_MULTIPART_BYTES);
 }
 
 function parseRoute(url) {
@@ -328,6 +397,9 @@ function isLoopback(req) {
   return peer === '127.0.0.1' || peer === '::1' || peer === '::ffff:127.0.0.1';
 }
 
+// NOTE: Keeps loopback + x-auth-email proxy header contract compatible with live
+// vh-auth-gate/Caddy. Follow-up hardening tracked separately: verify an
+// HMAC/shared proxy-secret header so local processes cannot spoof x-auth-email.
 function isSsoAuthed(req) {
   if (!isLoopback(req)) return false;
   const raw = req.headers['x-auth-email'];
@@ -342,7 +414,8 @@ function requiresUiAuth(req) {
 // ── routes ──────────────────────────────────────────────────
 
 const server = http.createServer(async (req, res) => {
-  if (req.method === 'OPTIONS') { cors(res); res.writeHead(204); res.end(); return; }
+  setSecurityHeaders(res);
+  if (req.method === 'OPTIONS') { cors(req, res); setSecurityHeaders(res, { api: true }); res.writeHead(204); res.end(); return; }
 
   const { path, params } = parseRoute(req.url);
 
@@ -355,8 +428,7 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       if (path === '/login' && req.method === 'POST') {
-        res.setHeader('Cache-Control', 'no-store');
-        return send(res, 410, { error: 'password_login_disabled', login_url: '/__sso/login' });
+        return send(req, res, 410, { error: 'password_login_disabled', login_url: '/__sso/login' });
       }
       if (path === '/logout' && (req.method === 'GET' || req.method === 'POST')) {
         const m = (req.headers.cookie || '').match(/(?:^|;\s*)xvp_session=([a-f0-9-]+)/);
@@ -367,7 +439,8 @@ const server = http.createServer(async (req, res) => {
           res.end();
           return;
         }
-        cors(res);
+        cors(req, res);
+        setSecurityHeaders(res, { api: true });
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Set-Cookie': clearCookie });
         res.end(JSON.stringify({ ok: true, redirect_to: '/__sso/logout' }));
         return;
@@ -378,13 +451,13 @@ const server = http.createServer(async (req, res) => {
           res.end();
           return;
         }
-        return send(res, 401, { error: 'unauthorized', login_url: '/__sso/login' });
+        return send(req, res, 401, { error: 'unauthorized', login_url: '/__sso/login' });
       }
     }
 
     // ── static files ──────────────────────────────────────
     if (req.method === 'GET' && (path === '/' || path === '/index.html')) {
-      cors(res);
+      cors(req, res);
       res.writeHead(200, { 'Content-Type': 'text/html' });
       res.end(readFileSync(resolve(__dir, 'index.html')));
       return;
@@ -392,14 +465,45 @@ const server = http.createServer(async (req, res) => {
 
     // Serve local media files
     if (req.method === 'GET' && path.startsWith('/media/')) {
-      const relPath = path.slice(7); // remove /media/
-      const filePath = resolve(MEDIA_DIR, relPath);
-      if (!filePath.startsWith(MEDIA_DIR) || !existsSync(filePath)) {
-        return send(res, 404, { error: 'Not found' });
+      let relPath;
+      try {
+        relPath = decodeURIComponent(path.slice(7)); // remove /media/
+      } catch {
+        return send(req, res, 400, { error: 'Invalid path' });
+      }
+      if (!relPath || relPath.includes('\0')) {
+        return send(req, res, 404, { error: 'Not found' });
+      }
+      let filePath;
+      let stat;
+      try {
+        const realMediaDir = realpathSync(MEDIA_DIR);
+        const candidate = resolve(realMediaDir, relPath);
+        if (!candidate.startsWith(realMediaDir + sep)) {
+          return send(req, res, 404, { error: 'Not found' });
+        }
+        filePath = realpathSync(candidate);
+        if (!filePath.startsWith(realMediaDir + sep)) {
+          return send(req, res, 404, { error: 'Not found' });
+        }
+        stat = statSync(filePath);
+      } catch {
+        return send(req, res, 404, { error: 'Not found' });
+      }
+      if (!stat.isFile()) {
+        return send(req, res, 404, { error: 'Not found' });
       }
       const ext = extname(filePath).toLowerCase();
-      cors(res);
-      res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
+      const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+      const headers = {
+        'Content-Type': contentType,
+        'X-Content-Type-Options': 'nosniff',
+      };
+      if (!SAFE_INLINE_MEDIA_TYPES.has(contentType)) {
+        headers['Content-Disposition'] = `attachment; filename="${basename(filePath).replace(/["\r\n]/g, '_')}"`;
+      }
+      cors(req, res);
+      res.writeHead(200, headers);
       createReadStream(filePath).pipe(res);
       return;
     }
@@ -413,7 +517,7 @@ const server = http.createServer(async (req, res) => {
       const drafts = stmts.listDrafts.all(kind).map(({ thread_json, ...d }) => ({
         ...d, thread: JSON.parse(thread_json).map(({ media, ...t }) => t),
       }));
-      return send(res, 200, { drafts });
+      return send(req, res, 200, { drafts });
     }
 
     // POST /drafts — create draft (kind: 'draft' | 'suggestion')
@@ -423,47 +527,47 @@ const server = http.createServer(async (req, res) => {
       const thread = body.thread || body.tweets || [{ text: body.text || '' }];
       const kind = body.kind === 'suggestion' ? 'suggestion' : 'draft';
       stmts.insertDraft.run(id, JSON.stringify(thread), kind);
-      return send(res, 201, { ok: true, id, thread, kind });
+      return send(req, res, 201, { ok: true, id, thread, kind });
     }
 
     // POST /drafts/:id/promote — suggestion → real draft (Welf pulls it into the composer)
     const promoteMatch = path.match(/^\/drafts\/([a-z0-9-]+)\/promote$/);
     if (req.method === 'POST' && promoteMatch) {
       const draft = stmts.getDraft.get(promoteMatch[1]);
-      if (!draft) return send(res, 404, { error: 'Not found' });
+      if (!draft) return send(req, res, 404, { error: 'Not found' });
       db.prepare("UPDATE drafts SET kind = 'draft', updated_at = datetime('now') WHERE id = ?").run(draft.id);
-      return send(res, 200, { ok: true, id: draft.id });
+      return send(req, res, 200, { ok: true, id: draft.id });
     }
 
     // GET /drafts/:id
     const draftGetMatch = path.match(/^\/drafts\/([a-z0-9-]+)$/);
     if (req.method === 'GET' && draftGetMatch) {
       const draft = stmts.getDraft.get(draftGetMatch[1]);
-      if (!draft) return send(res, 404, { error: 'Not found' });
+      if (!draft) return send(req, res, 404, { error: 'Not found' });
       const media = stmts.listMedia.all(draft.id);
       const { thread_json, ...meta } = draft;
-      return send(res, 200, { ...meta, thread: JSON.parse(thread_json), media });
+      return send(req, res, 200, { ...meta, thread: JSON.parse(thread_json), media });
     }
 
     // PUT /drafts/:id
     const draftPutMatch = path.match(/^\/drafts\/([a-z0-9-]+)$/);
     if (req.method === 'PUT' && draftPutMatch) {
       const draft = stmts.getDraft.get(draftPutMatch[1]);
-      if (!draft) return send(res, 404, { error: 'Not found' });
+      if (!draft) return send(req, res, 404, { error: 'Not found' });
       const body = await readBody(req);
       const thread = body.thread || body.tweets || JSON.parse(draft.thread_json);
       stmts.updateDraft.run(JSON.stringify(thread), draft.id);
-      return send(res, 200, { ok: true, id: draft.id, thread });
+      return send(req, res, 200, { ok: true, id: draft.id, thread });
     }
 
     // DELETE /drafts/:id
     const draftDelMatch = path.match(/^\/drafts\/([a-z0-9-]+)$/);
     if (req.method === 'DELETE' && draftDelMatch) {
       const draft = stmts.getDraft.get(draftDelMatch[1]);
-      if (!draft) return send(res, 404, { error: 'Not found' });
+      if (!draft) return send(req, res, 404, { error: 'Not found' });
       stmts.deleteMediaByDraft.run(draft.id);
       stmts.deleteDraft.run(draft.id);
-      return send(res, 200, { ok: true });
+      return send(req, res, 200, { ok: true });
     }
 
     // ── media ─────────────────────────────────────────────
@@ -472,12 +576,12 @@ const server = http.createServer(async (req, res) => {
     const mediaPostMatch = path.match(/^\/drafts\/([a-z0-9-]+)\/media$/);
     if (req.method === 'POST' && mediaPostMatch) {
       const draft = stmts.getDraft.get(mediaPostMatch[1]);
-      if (!draft) return send(res, 404, { error: 'Draft not found' });
+      if (!draft) return send(req, res, 404, { error: 'Draft not found' });
 
       const buf = await readMultipart(req);
       const ct = req.headers['content-type'] || '';
       const boundaryMatch = ct.match(/boundary=(.+)/);
-      if (!boundaryMatch) return send(res, 400, { error: 'Missing boundary' });
+      if (!boundaryMatch) return send(req, res, 400, { error: 'Missing boundary' });
 
       // Simple multipart parser for single file
       const boundary = boundaryMatch[1];
@@ -490,7 +594,10 @@ const server = http.createServer(async (req, res) => {
         if (!filenameMatch) continue;
 
         const filename = filenameMatch[1];
-        const ext = extname(filename).toLowerCase();
+        const ext = extname(basename(filename)).toLowerCase();
+        if (!ALLOWED_MEDIA_EXTS.has(ext)) {
+          return send(req, res, 400, { error: 'Disallowed file extension' });
+        }
         const mediaId = randomUUID().slice(0, 12);
         const savedName = `${mediaId}${ext}`;
         const savedPath = resolve(MEDIA_DIR, savedName);
@@ -504,17 +611,17 @@ const server = http.createServer(async (req, res) => {
         const tweetIdx = parseInt(params.tweet_idx || '0', 10);
         stmts.insertMedia.run(mediaId, draft.id, tweetIdx, savedPath, mime);
 
-        return send(res, 201, { ok: true, id: mediaId, path: `/media/${savedName}`, file_path: savedPath });
+        return send(req, res, 201, { ok: true, id: mediaId, path: `/media/${savedName}`, file_path: savedPath });
       }
 
-      return send(res, 400, { error: 'No file found in upload' });
+      return send(req, res, 400, { error: 'No file found in upload' });
     }
 
     // DELETE /drafts/:id/media/:mid
     const mediaDelMatch = path.match(/^\/drafts\/([a-z0-9-]+)\/media\/([a-z0-9-]+)$/);
     if (req.method === 'DELETE' && mediaDelMatch) {
       stmts.deleteMedia.run(mediaDelMatch[2], mediaDelMatch[1]);
-      return send(res, 200, { ok: true });
+      return send(req, res, 200, { ok: true });
     }
 
     // ── posting ───────────────────────────────────────────
@@ -528,17 +635,17 @@ const server = http.createServer(async (req, res) => {
 
       if (draftId) {
         const draft = stmts.getDraft.get(draftId);
-        if (!draft) return send(res, 404, { error: 'Draft not found' });
+        if (!draft) return send(req, res, 404, { error: 'Draft not found' });
         // Block if already posted or currently being posted
-        if (draft.status === 'posted') return send(res, 409, { error: 'Already posted', url: draft.tweet_url });
-        if (draft.status === 'posting') return send(res, 409, { error: 'Post already in flight — wait for it to complete' });
+        if (draft.status === 'posted') return send(req, res, 409, { error: 'Already posted', url: draft.tweet_url });
+        if (draft.status === 'posting') return send(req, res, 409, { error: 'Post already in flight — wait for it to complete' });
         // Mark as posting to prevent concurrent attempts
         stmts.updateDraftStatus.run('posting', draftId);
         tweets = JSON.parse(draft.thread_json);
       } else {
         // For raw posts (no draft), check content-based dedup
         const textKey = (body.tweets || [{ text: body.text }]).map(t => t.text).join('||');
-        if (postInFlight.has(textKey)) return send(res, 409, { error: 'Duplicate post in flight' });
+        if (postInFlight.has(textKey)) return send(req, res, 409, { error: 'Duplicate post in flight' });
         postInFlight.add(textKey);
         // Auto-clear after 30s as safety valve
         setTimeout(() => postInFlight.delete(textKey), 30000);
@@ -566,7 +673,8 @@ const server = http.createServer(async (req, res) => {
           if (t.media && Array.isArray(t.media)) {
             for (const img of t.media) {
               if (img.data) {
-                const ext = (img.mimeType || 'image/png').split('/')[1] || 'png';
+                const ext = INLINE_IMG_EXT[String(img.mimeType || 'image/png').toLowerCase()];
+                if (!ext) throw httpError(400, 'Unsupported image type');
                 const tmpPath = resolve(MEDIA_DIR, `tmp_${randomUUID().slice(0,8)}.${ext}`);
                 writeFileSync(tmpPath, Buffer.from(img.data, 'base64'));
                 const vpsPath = await uploadMediaToVPS(tmpPath);
@@ -594,7 +702,7 @@ const server = http.createServer(async (req, res) => {
         // mine and stats caches so the next load fetches live.
         db.prepare("DELETE FROM feed_cache WHERE feed_key IN ('mine', 'stats')").run();
 
-        return send(res, 200, { ok: true, url: result.url, id: result.id });
+        return send(req, res, 200, { ok: true, url: result.url, id: result.id });
       } catch (postErr) {
         // Reset draft status on failure so user can retry
         if (draftId) stmts.updateDraftStatus.run('draft', draftId);
@@ -610,7 +718,7 @@ const server = http.createServer(async (req, res) => {
       const tweets = body.tweets || [{ text: body.text }];
       const scheduledAt = body.scheduled_at;
 
-      if (!scheduledAt) return send(res, 400, { error: 'scheduled_at required' });
+      if (!scheduledAt) return send(req, res, 400, { error: 'scheduled_at required' });
 
       const result = await vpsRequest('POST', '/schedule', {
         tweets: tweets.map((t, i) => ({
@@ -626,55 +734,55 @@ const server = http.createServer(async (req, res) => {
         stmts.updateDraftScheduled.run(scheduledAt, body.draft_id);
       }
 
-      return send(res, 200, result);
+      return send(req, res, 200, result);
     }
 
     // GET /queue
     if (req.method === 'GET' && path === '/queue') {
       const data = await vpsRequest('GET', '/queue');
-      return send(res, 200, data);
+      return send(req, res, 200, data);
     }
 
     // DELETE /queue/:id
     const queueDelMatch = path.match(/^\/queue\/([a-z0-9]+)$/);
     if (req.method === 'DELETE' && queueDelMatch) {
       const data = await vpsRequest('DELETE', `/queue/${queueDelMatch[1]}`);
-      return send(res, 200, data);
+      return send(req, res, 200, data);
     }
 
     // POST/DELETE /tweet/:id/like — like / unlike
     const likeMatch = path.match(/^\/tweet\/(\d+)\/like$/);
     if (likeMatch && (req.method === 'POST' || req.method === 'DELETE')) {
       const data = await vpsRequest(req.method, `/tweet/${likeMatch[1]}/like`);
-      return send(res, 200, data);
+      return send(req, res, 200, data);
     }
 
     // POST/DELETE /tweet/:id/retweet — repost / undo repost
     const rtMatch = path.match(/^\/tweet\/(\d+)\/retweet$/);
     if (rtMatch && (req.method === 'POST' || req.method === 'DELETE')) {
       const data = await vpsRequest(req.method, `/tweet/${rtMatch[1]}/retweet`);
-      return send(res, 200, data);
+      return send(req, res, 200, data);
     }
 
     // DELETE /tweet/:id — delete a tweet
     const tweetDelMatch = path.match(/^\/tweet\/(\d+)$/);
     if (req.method === 'DELETE' && tweetDelMatch) {
       const data = await vpsRequest('DELETE', `/tweet/${tweetDelMatch[1]}`);
-      return send(res, 200, data);
+      return send(req, res, 200, data);
     }
 
     // ── feed + stats (proxy to VPS) ──────────────────────
 
     if (req.method === 'GET' && path === '/tweets') {
-      const count = params.count || 20;
+      const count = clampCount(params.count, 20, 5, 100);
       const data = await vpsRequest('GET', `/tweets?count=${count}`);
-      return send(res, 200, data);
+      return send(req, res, 200, data);
     }
 
     if (req.method === 'GET' && path === '/activity') {
-      const count = params.count || 20;
+      const count = clampCount(params.count, 20, 5, 100);
       const data = await vpsRequest('GET', `/activity?count=${count}`);
-      return send(res, 200, data);
+      return send(req, res, 200, data);
     }
 
     // Stats bar of the feed tab: 2 X reads per live fetch, so cached like the
@@ -683,15 +791,15 @@ const server = http.createServer(async (req, res) => {
       const data = await cachedFeed('stats', 15, params.refresh, () =>
         vpsRequest('GET', `/stats${params.refresh ? '?refresh=1' : ''}`),
       );
-      return send(res, 200, data);
+      return send(req, res, 200, data);
     }
 
     if (req.method === 'GET' && path === '/status') {
       try {
         const data = await vpsRequest('GET', '/status');
-        return send(res, 200, { ...data, configured: true });
+        return send(req, res, 200, { ...data, configured: true });
       } catch {
-        return send(res, 200, { ok: false, configured: false, error: 'VPS unreachable' });
+        return send(req, res, 200, { ok: false, configured: false, error: 'VPS unreachable' });
       }
     }
 
@@ -713,7 +821,7 @@ const server = http.createServer(async (req, res) => {
       if (params.sort === 'top') {
         tweets = [...tweets].sort((a, b) => engagementScore(b.metrics) - engagementScore(a.metrics));
       }
-      return send(res, 200, { ...data, tweets, sort: params.sort || 'recent' });
+      return send(req, res, 200, { ...data, tweets, sort: params.sort || 'recent' });
     }
 
     // GET /feeds/replies — mentions inbox with local done-toggle, cached 10 min
@@ -723,7 +831,7 @@ const server = http.createServer(async (req, res) => {
       );
       const done = new Set(stmts.listRepliesDone.all().map(r => r.tweet_id));
       const mentions = (data.mentions || []).map(m => ({ ...m, done: done.has(String(m.id)) }));
-      return send(res, 200, { ...data, mentions });
+      return send(req, res, 200, { ...data, mentions });
     }
 
     // POST /feeds/replies/:id/done {done:bool} — toggle replied-to state
@@ -732,7 +840,7 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
       if (body.done === false) stmts.unmarkReplyDone.run(replyDoneMatch[1]);
       else stmts.markReplyDone.run(replyDoneMatch[1]);
-      return send(res, 200, { ok: true });
+      return send(req, res, 200, { ok: true });
     }
 
     // GET /feeds/arena — blocks from configured Are.na channels, cached 30 min
@@ -763,7 +871,7 @@ const server = http.createServer(async (req, res) => {
         blocks.sort((a, b) => new Date(b.connected_at) - new Date(a.connected_at));
         return { blocks, channels };
       });
-      return send(res, 200, data);
+      return send(req, res, 200, data);
     }
 
     // GET /feeds/topical — keyword-curated X search, cached 60 min (credit-hungry)
@@ -788,15 +896,15 @@ const server = http.createServer(async (req, res) => {
           new Date(b.created_at) - new Date(a.created_at));
         return { tweets, keywords, errors: errors.length ? errors : undefined };
       });
-      return send(res, 200, data);
+      return send(req, res, 200, data);
     }
 
     // ── settings (keyword/algorithm editor backend) ──────
     const settingMatch = path.match(/^\/settings\/([a-z_]+)$/);
     if (req.method === 'GET' && settingMatch) {
       const row = stmts.getSetting.get(settingMatch[1]);
-      if (!row) return send(res, 404, { error: 'Not found' });
-      return send(res, 200, { key: settingMatch[1], value: JSON.parse(row.value) });
+      if (!row) return send(req, res, 404, { error: 'Not found' });
+      return send(req, res, 200, { key: settingMatch[1], value: JSON.parse(row.value) });
     }
     if (req.method === 'PUT' && settingMatch) {
       const body = await readBody(req);
@@ -804,13 +912,13 @@ const server = http.createServer(async (req, res) => {
       // Invalidate feeds that depend on settings
       if (settingMatch[1] === 'feed_keywords') db.prepare("DELETE FROM feed_cache WHERE feed_key = 'topical'").run();
       if (settingMatch[1] === 'arena_channels') db.prepare("DELETE FROM feed_cache WHERE feed_key = 'arena'").run();
-      return send(res, 200, { ok: true, key: settingMatch[1], value: body.value });
+      return send(req, res, 200, { ok: true, key: settingMatch[1], value: body.value });
     }
 
     // ── analytics (computed from cache, zero credits) ─────
     if (req.method === 'GET' && path === '/analytics') {
       const row = stmts.getFeedCache.get('mine');
-      if (!row) return send(res, 200, { ok: false, error: 'No tweet data cached yet — open the Mine feed first' });
+      if (!row) return send(req, res, 200, { ok: false, error: 'No tweet data cached yet — open the Mine feed first' });
       const tweets = (JSON.parse(row.json).tweets || [])
         .slice()
         .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
@@ -832,7 +940,7 @@ const server = http.createServer(async (req, res) => {
       };
       const replies = tweets.filter(t => t.text.startsWith('@')).length;
 
-      return send(res, 200, {
+      return send(req, res, 200, {
         ok: true,
         sample: tweets.length,
         cached_at: row.fetched_at,
@@ -849,7 +957,7 @@ const server = http.createServer(async (req, res) => {
       const assets = stmts.listAssets.all().map(a => ({
         ...a, tags: JSON.parse(a.tags || '[]'),
       }));
-      return send(res, 200, { assets });
+      return send(req, res, 200, { assets });
     }
 
     // POST /assets — create text asset or upload image
@@ -860,7 +968,7 @@ const server = http.createServer(async (req, res) => {
         // File upload
         const buf = await readMultipart(req);
         const boundaryMatch = ct.match(/boundary=(.+)/);
-        if (!boundaryMatch) return send(res, 400, { error: 'Missing boundary' });
+        if (!boundaryMatch) return send(req, res, 400, { error: 'Missing boundary' });
 
         const boundary = boundaryMatch[1];
         const parts = buf.toString('binary').split(`--${boundary}`);
@@ -872,7 +980,10 @@ const server = http.createServer(async (req, res) => {
           if (!filenameMatch) continue;
 
           const filename = filenameMatch[1];
-          const ext = extname(filename).toLowerCase();
+          const ext = extname(basename(filename)).toLowerCase();
+          if (!ALLOWED_ASSET_EXTS.has(ext)) {
+            return send(req, res, 400, { error: 'Disallowed file extension' });
+          }
           const assetId = randomUUID().slice(0, 12);
           const savedName = `${assetId}${ext}`;
           const savedPath = resolve(ASSETS_DIR, savedName);
@@ -881,28 +992,28 @@ const server = http.createServer(async (req, res) => {
           writeFileSync(savedPath, bodyData, 'binary');
 
           stmts.insertAsset.run(assetId, 'image', filename, null, savedPath, '[]');
-          return send(res, 201, { ok: true, id: assetId, path: `/media/assets/${savedName}` });
+          return send(req, res, 201, { ok: true, id: assetId, path: `/media/assets/${savedName}` });
         }
-        return send(res, 400, { error: 'No file in upload' });
+        return send(req, res, 400, { error: 'No file in upload' });
       }
 
       // Text/note asset
       const body = await readBody(req);
       const id = randomUUID().slice(0, 12);
       stmts.insertAsset.run(id, body.type || 'text', body.title || null, body.content || '', null, JSON.stringify(body.tags || []));
-      return send(res, 201, { ok: true, id });
+      return send(req, res, 201, { ok: true, id });
     }
 
     // DELETE /assets/:id
     const assetDelMatch = path.match(/^\/assets\/([a-z0-9-]+)$/);
     if (req.method === 'DELETE' && assetDelMatch) {
       const asset = stmts.getAsset.get(assetDelMatch[1]);
-      if (!asset) return send(res, 404, { error: 'Not found' });
+      if (!asset) return send(req, res, 404, { error: 'Not found' });
       if (asset.file_path && existsSync(asset.file_path)) {
         unlinkSync(asset.file_path);
       }
       stmts.deleteAsset.run(asset.id);
-      return send(res, 200, { ok: true });
+      return send(req, res, 200, { ok: true });
     }
 
     // ── jam (CC integration) ─────────────────────────────
@@ -911,7 +1022,7 @@ const server = http.createServer(async (req, res) => {
     const jamMatch = path.match(/^\/drafts\/([a-z0-9-]+)\/jam$/);
     if (req.method === 'POST' && jamMatch) {
       const draft = stmts.getDraft.get(jamMatch[1]);
-      if (!draft) return send(res, 404, { error: 'Draft not found' });
+      if (!draft) return send(req, res, 404, { error: 'Draft not found' });
 
       const thread = JSON.parse(draft.thread_json).map(({ media, ...t }) => t); // jam works on text
       const jamData = {
@@ -940,16 +1051,19 @@ const server = http.createServer(async (req, res) => {
         console.error('jam clipboard/terminal failed:', e.message);
       }
 
-      return send(res, 200, { ok: true, prompt, message: 'Copied /cc-x-jam prompt — paste in Terminal' });
+      return send(req, res, 200, { ok: true, prompt, message: 'Copied /cc-x-jam prompt — paste in Terminal' });
     }
 
     // ── 404 ──────────────────────────────────────────────
 
-    send(res, 404, { error: 'Not found' });
+    send(req, res, 404, { error: 'Not found' });
 
   } catch (e) {
-    console.error(`${req.method} ${path} error:`, e.message);
-    send(res, 500, { error: e.message });
+    if (e && typeof e.status === 'number' && e.status >= 400 && e.status < 500) {
+      return send(req, res, e.status, { error: e.message });
+    }
+    console.error(`${req.method} ${path} error:`, e?.message || e);
+    send(req, res, 500, { error: 'Internal server error' });
   }
 });
 
