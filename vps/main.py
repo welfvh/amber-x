@@ -13,6 +13,7 @@ import uuid
 import sqlite3
 import logging
 import hashlib
+import hmac
 import base64
 import secrets
 import threading
@@ -72,6 +73,32 @@ REQUIRED_X_ENV_VARS = (
 )
 
 TWEET_ID_RE = re.compile(r"^[0-9]{1,30}$")
+ALLOWED_MEDIA_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".mp4", ".mov"}
+
+
+def _constant_time_eq(a: object, b: object) -> bool:
+    if not isinstance(a, str) or not isinstance(b, str):
+        return False
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
+def _validate_tweet_id(tweet_id: str) -> str:
+    if not isinstance(tweet_id, str) or not TWEET_ID_RE.fullmatch(tweet_id):
+        raise HTTPException(400, "Invalid tweet ID")
+    return tweet_id
+
+
+def _resolve_upload_path(path: object) -> Path:
+    if not isinstance(path, str) or not path or "\x00" in path:
+        raise HTTPException(400, "Invalid media path")
+    upload_root = UPLOAD_DIR.resolve()
+    try:
+        resolved = Path(path).resolve(strict=False)
+    except (OSError, ValueError):
+        raise HTTPException(400, "Invalid media path")
+    if resolved == upload_root or not resolved.is_relative_to(upload_root):
+        raise HTTPException(400, "Media path must be inside upload directory")
+    return resolved
 
 # ── auth middleware ──────────────────────────────────────────
 # Require Bearer token on all endpoints. Token set via XVP_AUTH_TOKEN env var.
@@ -87,7 +114,7 @@ def verify_token(request: Request):
     if not expected:
         raise HTTPException(500, "XVP_AUTH_TOKEN not configured")
     auth_header = request.headers.get("Authorization", "")
-    if not auth_header.startswith("Bearer ") or auth_header[7:] != expected:
+    if not auth_header.startswith("Bearer ") or not _constant_time_eq(auth_header[7:], expected):
         raise HTTPException(401, "Unauthorized")
 
 
@@ -609,6 +636,10 @@ def _iso_dt(value) -> Optional[str]:
 
 def post_tweets(tweets: list[TweetPayload]) -> dict:
     """Post a tweet or thread via tweepy. Returns {url, id}."""
+    resolved_media_by_tweet = [
+        [_resolve_upload_path(path) for path in (tweet.media_paths or [])]
+        for tweet in tweets
+    ]
     check_budget(len(tweets) * PRICE_WRITE, essential=True)
     client = get_v2_client()
     api = None
@@ -616,16 +647,15 @@ def post_tweets(tweets: list[TweetPayload]) -> dict:
     previous_id = None
     first_id = None
 
-    for tweet in tweets:
+    for idx, tweet in enumerate(tweets):
         media_ids = []
-        if tweet.media_paths:
-            for path in tweet.media_paths:
-                if os.path.exists(path):
-                    if api is None:
-                        api = get_v1_api()
-                    media = api.media_upload(path)
-                    media_ids.append(media.media_id)
-                    log.info(f"Uploaded media: {path} -> {media.media_id}")
+        for resolved in resolved_media_by_tweet[idx]:
+            if resolved.is_file():
+                if api is None:
+                    api = get_v1_api()
+                media = api.media_upload(str(resolved))
+                media_ids.append(media.media_id)
+                log.info(f"Uploaded media: {resolved} -> {media.media_id}")
 
         kwargs = {"text": tweet.text or " "}
         if media_ids:
@@ -841,7 +871,9 @@ def status(live: bool = False):
 @app.post("/upload")
 async def upload(file: UploadFile = File(...)):
     """Receive a media file, save to temp dir, return path for use in /post."""
-    ext = Path(file.filename).suffix or ".bin"
+    ext = Path(file.filename or "").suffix.lower()
+    if ext not in ALLOWED_MEDIA_EXTS:
+        raise HTTPException(status_code=400, detail="Unsupported media file extension")
     filename = f"xvp_{uuid.uuid4().hex[:8]}{ext}"
     filepath = UPLOAD_DIR / filename
 
@@ -887,6 +919,7 @@ def post(req: PostRequest):
 @app.post("/tweet/{tweet_id}/like")
 def like_tweet(tweet_id: str):
     """Like a tweet as @_welf."""
+    _validate_tweet_id(tweet_id)
     check_budget(PRICE_WRITE, essential=True)
     try:
         get_v2_client().like(tweet_id, user_auth=True)
@@ -902,6 +935,7 @@ def like_tweet(tweet_id: str):
 @app.delete("/tweet/{tweet_id}/like")
 def unlike_tweet(tweet_id: str):
     """Remove a like."""
+    _validate_tweet_id(tweet_id)
     check_budget(PRICE_WRITE, essential=True)
     try:
         get_v2_client().unlike(tweet_id, user_auth=True)
@@ -917,6 +951,7 @@ def unlike_tweet(tweet_id: str):
 @app.post("/tweet/{tweet_id}/retweet")
 def retweet_tweet(tweet_id: str):
     """Repost a tweet as @_welf."""
+    _validate_tweet_id(tweet_id)
     check_budget(PRICE_WRITE, essential=True)
     try:
         get_v2_client().retweet(tweet_id, user_auth=True)
@@ -932,6 +967,7 @@ def retweet_tweet(tweet_id: str):
 @app.delete("/tweet/{tweet_id}/retweet")
 def unretweet_tweet(tweet_id: str):
     """Undo a repost."""
+    _validate_tweet_id(tweet_id)
     check_budget(PRICE_WRITE, essential=True)
     try:
         get_v2_client().unretweet(tweet_id, user_auth=True)
@@ -947,6 +983,7 @@ def unretweet_tweet(tweet_id: str):
 @app.delete("/tweet/{tweet_id}")
 def delete_tweet(tweet_id: str):
     """Delete a tweet by ID."""
+    _validate_tweet_id(tweet_id)
     check_budget(PRICE_WRITE, essential=True)
     try:
         client = get_v2_client()
@@ -967,6 +1004,9 @@ def schedule(req: ScheduleRequest):
     """Schedule a post for a future time."""
     if not req.tweets:
         raise HTTPException(400, "No tweets provided")
+    for t in req.tweets:
+        for path in t.media_paths or []:
+            _resolve_upload_path(path)
 
     schedule_id = uuid.uuid4().hex[:12]
     scheduled_dt = datetime.fromisoformat(req.scheduled_at)
@@ -1625,7 +1665,8 @@ def auth_callback(code: str = "", state: str = "", error: str = ""):
         raise HTTPException(400, f"Auth error: {error}")
     if not code:
         raise HTTPException(400, "No authorization code received")
-    if state != _pkce_state.get("state"):
+    expected_state = _pkce_state.get("state")
+    if not expected_state or not _constant_time_eq(state, expected_state):
         raise HTTPException(400, "State mismatch — possible CSRF")
 
     code_verifier = _pkce_state.get("code_verifier")
@@ -1757,4 +1798,4 @@ def bookmarks(
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8142)
+    uvicorn.run(app, host="127.0.0.1", port=8142)

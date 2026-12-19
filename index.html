@@ -1871,9 +1871,9 @@
       if (!u || !u.url) continue;
       const eu = esc(u.url);
       if (!html.includes(eu)) continue;
-      const href = esc(u.expanded_url || u.url);
+      const href = safeUrl(u.expanded_url) || safeUrl(u.url);
       const disp = esc(u.display_url || u.expanded_url || u.url);
-      html = html.split(eu).join(`<a href="${href}" target="_blank" rel="noopener">${disp}</a>`);
+      html = html.split(eu).join(href ? `<a href="${href}" target="_blank" rel="noopener">${disp}</a>` : disp);
     }
     // bare URLs not covered by entities (e.g. stale cache without urls[])
     html = html.replace(/(^|[^"'>])(https?:\/\/(?:[^\s<&]|&(?!quot;|#39;))+)/g, (m, pre, url) =>
@@ -1912,8 +1912,9 @@
     const username = t.author_username || (myProfile && myProfile.username) || '_welf';
     const name = t.author_name || (!t.author_username && myProfile && myProfile.name) || username;
     const avatar = t.author_image || (!t.author_username && myProfile && myProfile.avatar) || null;
-    const avatarHtml = avatar
-      ? `<img class="tw-avatar" src="${esc(avatar.replace('_normal', '_bigger'))}" alt="" loading="lazy">`
+    const safeAvatar = typeof avatar === 'string' ? safeUrl(avatar.replace('_normal', '_bigger')) : '';
+    const avatarHtml = safeAvatar
+      ? `<img class="tw-avatar" src="${safeAvatar}" alt="" loading="lazy">`
       : `<div class="tw-avatar">${esc((name[0] || 'W').toUpperCase())}</div>`;
     const key = String(t.id);
     const liked = likedState.get(key), rted = rtState.get(key);
@@ -1933,10 +1934,10 @@
           ${tweetMedia(t.media)}
           ${extra}
           <div class="tw-actions">
-            <button class="tw-act reply" title="Reply" onclick="startReply('${t.id}', '${esc(username)}')">
+            <button class="tw-act reply" title="Reply" data-tweet-id="${esc(t.id)}" data-username="${esc(username)}" onclick="startReply(this.dataset.tweetId, this.dataset.username)">
               <span class="ico">${SVG.reply}</span><span>${fmtNum(m.replies || 0)}</span>
             </button>
-            <button class="tw-act rt${rted ? ' on' : ''}" title="Repost" data-count="${m.retweets || 0}" onclick="openRtMenu(event, '${t.id}', '${esc(username)}')">
+            <button class="tw-act rt${rted ? ' on' : ''}" title="Repost" data-count="${m.retweets || 0}" data-tweet-id="${esc(t.id)}" data-username="${esc(username)}" onclick="openRtMenu(event, this.dataset.tweetId, this.dataset.username)">
               <span class="ico">${SVG.rt}</span><span>${fmtNum((m.retweets || 0) + (rted ? 1 : 0))}</span>
             </button>
             <button class="tw-act like${liked ? ' on' : ''}" title="Like" data-count="${m.likes || 0}" onclick="toggleLike('${t.id}', this)">
@@ -1985,9 +1986,13 @@
     const rted = rtState.get(String(id));
     const menu = document.createElement('div');
     menu.className = 'rt-menu';
-    menu.innerHTML = `
-      <button onclick="doRepost('${id}', event)">${SVG.rt} ${rted ? 'Undo repost' : 'Repost'}</button>
-      <button onclick="startQuote('${id}', '${username}')">${SVG.quote} Quote</button>`;
+    const rtBtn = document.createElement('button');
+    rtBtn.innerHTML = `${SVG.rt} ${rted ? 'Undo repost' : 'Repost'}`;
+    rtBtn.addEventListener('click', (e) => doRepost(id, e));
+    const quoteBtn = document.createElement('button');
+    quoteBtn.innerHTML = `${SVG.quote} Quote`;
+    quoteBtn.addEventListener('click', () => startQuote(id, username));
+    menu.append(rtBtn, quoteBtn);
     document.body.appendChild(menu);
     const r = ev.currentTarget.getBoundingClientRect();
     menu.style.left = Math.min(r.left, innerWidth - 180) + 'px';
@@ -2205,7 +2210,7 @@
             ${countdown ? `<span class="queue-countdown">${countdown}</span>` : ''}
             <div class="queue-time">Scheduled: ${fmtDate(item.scheduled_at)}</div>
             <div class="draft-body">${esc(preview.slice(0, 200))}</div>
-            ${item.tweet_url ? `<div class="draft-meta"><a href="${item.tweet_url}" target="_blank">${item.tweet_url}</a></div>` : ''}
+            ${(() => { const u = safeUrl(item.tweet_url); return u ? `<div class="draft-meta"><a href="${u}" target="_blank" rel="noopener">${esc(item.tweet_url)}</a></div>` : ''; })()}
             ${item.error ? `<div class="draft-meta" style="color:var(--danger)">Error: ${esc(item.error)}</div>` : ''}
             ${item.status === 'pending' ? `<div class="draft-actions"><button class="btn btn-danger" onclick="cancelScheduled('${item.id}')">Cancel</button></div>` : ''}
           </div>
@@ -2328,9 +2333,10 @@
     return d.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
 
-  // Third-party URLs (Are.na blocks) reach src/href only as http(s).
+  // Third-party URLs (Are.na blocks, tweet entities, avatars, queue links) reach src/href only as http(s).
   function safeUrl(u) {
-    return /^https?:\/\//i.test(u || '') ? esc(u) : '';
+    const s = typeof u === 'string' ? u.trim() : '';
+    return /^https?:\/\//i.test(s) ? esc(s) : '';
   }
 
   function fmtNum(n) {

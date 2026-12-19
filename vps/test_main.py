@@ -866,3 +866,207 @@ def test_spend_endpoint_summary_and_30_day_window(env):
     assert s["hydrated_tweets"] == 2
     assert s["response_cache_rows"] == 0
     assert s["cache"] == {"hydrated_tweets": 2, "response_cache_rows": 0}
+
+
+# ── 11. Security regression tests ─────────────────────────────
+
+
+def test_post_and_schedule_reject_media_paths_outside_upload_dir(env, monkeypatch):
+    c = env.client
+    upload_dir = env.main.UPLOAD_DIR
+    outside = env.tmp_path / "secret.png"
+    outside.write_bytes(b"secret-bytes")
+
+    sibling_dir = env.tmp_path / "uploads_evil"
+    sibling_dir.mkdir()
+    sibling_file = sibling_dir / "x.png"
+    sibling_file.write_bytes(b"sibling-bytes")
+
+    symlink_escape = upload_dir / "escape.png"
+    symlink_escape.symlink_to(outside)
+
+    uploaded_paths: list[str] = []
+
+    class FakeV1:
+        def media_upload(self, path):
+            uploaded_paths.append(path)
+            return SimpleNamespace(media_id="media_123")
+
+    monkeypatch.setattr(env.main, "get_v1_api", lambda: FakeV1())
+
+    for bad_path in (
+        str(outside),
+        str(sibling_file),
+        str(symlink_escape),
+        str(upload_dir),
+        f"{upload_dir}/ok.png\x00.jpg",
+        "",
+    ):
+        r = c.post(
+            "/post",
+            json={"tweets": [{"text": "hi", "media_paths": [bad_path]}]},
+            headers=auth_headers(),
+        )
+        assert r.status_code == 400, f"expected 400 for {bad_path!r}, got {r.status_code}"
+
+        rs = c.post(
+            "/schedule",
+            json={
+                "tweets": [{"text": "hi", "media_paths": [bad_path]}],
+                "scheduled_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+            },
+            headers=auth_headers(),
+        )
+        assert rs.status_code == 400, f"expected 400 on /schedule for {bad_path!r}, got {rs.status_code}"
+
+    # Non-string path rejected by helper
+    with pytest.raises(env.main.HTTPException) as exc_info:
+        env.main._resolve_upload_path(123)
+    assert exc_info.value.status_code == 400
+
+    # Thread with valid first tweet and invalid second tweet must reject before posting anything
+    r_thread = c.post(
+        "/post",
+        json={"tweets": [{"text": "t1"}, {"text": "t2", "media_paths": [str(outside)]}]},
+        headers=auth_headers(),
+    )
+    assert r_thread.status_code == 400
+    assert env.tweepy.count("create_tweet") == 0
+    assert uploaded_paths == []
+
+    # Valid file inside UPLOAD_DIR succeeds and passes canonical resolved path
+    valid_file = upload_dir / "valid.png"
+    valid_file.write_bytes(b"png-bytes")
+    r_ok = c.post(
+        "/post",
+        json={"tweets": [{"text": "ok post", "media_paths": [str(valid_file)]}]},
+        headers=auth_headers(),
+    )
+    assert r_ok.status_code == 200
+    assert uploaded_paths == [str(valid_file.resolve())]
+    assert env.tweepy.count("create_tweet") == 1
+
+
+def test_constant_time_token_and_oauth_state_comparisons(env, monkeypatch):
+    import hmac
+
+    c = env.client
+    calls: list[tuple] = []
+    real_compare = hmac.compare_digest
+
+    def spy_compare(a, b):
+        calls.append((a, b))
+        return real_compare(a, b)
+
+    monkeypatch.setattr(env.main.hmac, "compare_digest", spy_compare)
+
+    # Non-ASCII bearer token returns 401 cleanly (no TypeError -> 500)
+    fake_req = SimpleNamespace(
+        url=SimpleNamespace(path="/status"),
+        headers={"Authorization": "Bearer t\u00e9st"},
+    )
+    with pytest.raises(env.main.HTTPException) as exc_info:
+        env.main.verify_token(fake_req)
+    assert exc_info.value.status_code == 401
+    assert len(calls) >= 1
+
+    # HTTP wrong token returns 401 via compare_digest
+    before_http = len(calls)
+    assert c.get("/status", headers={"Authorization": "Bearer wrong"}).status_code == 401
+    assert len(calls) == before_http + 1
+
+    # Valid token passes via compare_digest
+    r_ok = c.get("/status", headers=auth_headers())
+    assert r_ok.status_code == 200
+
+    # OAuth callback rejects empty stored state and non-ASCII state safely
+    env.main._pkce_state.clear()
+    r_empty = c.get("/auth/callback?code=abc&state=")
+    assert r_empty.status_code == 400
+
+    env.main._pkce_state["state"] = ""
+    r_empty_stored = c.get("/auth/callback?code=abc&state=")
+    assert r_empty_stored.status_code == 400
+
+    env.main._pkce_state["state"] = "expected-state"
+    before = len(calls)
+    r_uni_state = c.get("/auth/callback?code=abc&state=st%C3%A4te")
+    assert r_uni_state.status_code == 400
+    assert len(calls) == before + 1
+
+    # Helper handles non-str inputs
+    assert env.main._constant_time_eq(None, "abc") is False
+    assert env.main._constant_time_eq("abc", 123) is False
+
+
+def test_tweet_id_validation_on_write_routes(env, monkeypatch):
+    c = env.client
+    write_calls: list[tuple[str, str]] = []
+    for method in ("like", "unlike", "retweet", "unretweet", "delete_tweet"):
+        monkeypatch.setattr(
+            env.tweepy,
+            method,
+            lambda tid, *a, _m=method, **kw: write_calls.append((_m, tid)),
+            raising=False,
+        )
+
+    bad_ids = ["abc", "123abc", "123%0A", "1" * 31]
+    routes = [
+        ("POST", "/tweet/{}/like"),
+        ("DELETE", "/tweet/{}/like"),
+        ("POST", "/tweet/{}/retweet"),
+        ("DELETE", "/tweet/{}/retweet"),
+        ("DELETE", "/tweet/{}"),
+    ]
+    for bad in bad_ids:
+        for method, tmpl in routes:
+            r = c.request(method, tmpl.format(bad), headers=auth_headers())
+            assert r.status_code == 400, f"{method} {tmpl.format(bad)} returned {r.status_code}"
+    assert write_calls == []
+
+    for method, tmpl in routes:
+        r = c.request(method, tmpl.format("123456"), headers=auth_headers())
+        assert r.status_code == 200
+    assert write_calls == [
+        ("like", "123456"),
+        ("unlike", "123456"),
+        ("retweet", "123456"),
+        ("unretweet", "123456"),
+        ("delete_tweet", "123456"),
+    ]
+
+
+def test_upload_extension_allowlist(env):
+    c = env.client
+    for bad_name in ("evil.html", "xss.svg", "payload.exe", "blob.bin", "noext"):
+        r = c.post(
+            "/upload",
+            files={"file": (bad_name, b"data", "application/octet-stream")},
+            headers=auth_headers(),
+        )
+        assert r.status_code == 400, f"expected 400 for {bad_name}, got {r.status_code}"
+
+    for good_name, expected_ext in (
+        ("pic.JPG", ".jpg"),
+        ("img.png", ".png"),
+        ("anim.gif", ".gif"),
+        ("photo.webp", ".webp"),
+        ("clip.mp4", ".mp4"),
+        ("vid.mov", ".mov"),
+        ("shot.jpeg", ".jpeg"),
+    ):
+        r = c.post(
+            "/upload",
+            files={"file": (good_name, b"media-bytes", "application/octet-stream")},
+            headers=auth_headers(),
+        )
+        assert r.status_code == 200, f"expected 200 for {good_name}, got {r.status_code}"
+        p = Path(r.json()["path"])
+        assert p.suffix == expected_ext
+        assert p.resolve().is_relative_to(env.main.UPLOAD_DIR.resolve())
+
+
+def test_main_defaults_to_loopback_host():
+    src = (VPS_DIR / "main.py").read_text()
+    assert 'uvicorn.run(app, host="127.0.0.1", port=8142)' in src
+    assert 'host="0.0.0.0"' not in src
