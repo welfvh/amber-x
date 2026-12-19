@@ -11,8 +11,8 @@
  */
 
 import http from 'http';
-import { readFileSync, writeFileSync, mkdirSync, existsSync, unlinkSync, createReadStream, statSync } from 'fs';
-import { resolve, dirname, extname, join, basename } from 'path';
+import { readFileSync, writeFileSync, mkdirSync, existsSync, unlinkSync, createReadStream, statSync, realpathSync } from 'fs';
+import { resolve, dirname, extname, join, basename, sep } from 'path';
 import { fileURLToPath } from 'url';
 import { execSync, spawn } from 'child_process';
 import { randomUUID } from 'crypto';
@@ -260,16 +260,17 @@ async function uploadMediaToVPS(filePath) {
 
 // ── HTTP helpers ────────────────────────────────────────────
 
-function cors(res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-}
-
 function send(res, code, body) {
-  cors(res);
   res.writeHead(code, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify(body));
+}
+
+function parseBoundedCount(raw, fallback = 20, min = 1, max = 100) {
+  if (raw === undefined || raw === '') return fallback;
+  if (!/^\d+$/.test(String(raw))) return null;
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < min || n > max) return null;
+  return n;
 }
 
 function readBody(req) {
@@ -305,8 +306,10 @@ const MIME_TYPES = {
   '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css',
   '.json': 'application/json', '.png': 'image/png', '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp',
+  '.mp4': 'video/mp4', '.mov': 'video/quicktime',
   '.svg': 'image/svg+xml', '.ico': 'image/x-icon',
 };
+const ALLOWED_MEDIA_EXTS = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp', '.mp4', '.mov']);
 
 // In-flight dedup for raw (non-draft) posts
 const postInFlight = new Set();
@@ -342,7 +345,7 @@ function requiresUiAuth(req) {
 // ── routes ──────────────────────────────────────────────────
 
 const server = http.createServer(async (req, res) => {
-  if (req.method === 'OPTIONS') { cors(res); res.writeHead(204); res.end(); return; }
+  if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
 
   const { path, params } = parseRoute(req.url);
 
@@ -367,7 +370,6 @@ const server = http.createServer(async (req, res) => {
           res.end();
           return;
         }
-        cors(res);
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Set-Cookie': clearCookie });
         res.end(JSON.stringify({ ok: true, redirect_to: '/__sso/logout' }));
         return;
@@ -384,7 +386,6 @@ const server = http.createServer(async (req, res) => {
 
     // ── static files ──────────────────────────────────────
     if (req.method === 'GET' && (path === '/' || path === '/index.html')) {
-      cors(res);
       res.writeHead(200, { 'Content-Type': 'text/html' });
       res.end(readFileSync(resolve(__dir, 'index.html')));
       return;
@@ -392,15 +393,37 @@ const server = http.createServer(async (req, res) => {
 
     // Serve local media files
     if (req.method === 'GET' && path.startsWith('/media/')) {
-      const relPath = path.slice(7); // remove /media/
-      const filePath = resolve(MEDIA_DIR, relPath);
-      if (!filePath.startsWith(MEDIA_DIR) || !existsSync(filePath)) {
+      let relPath;
+      try {
+        relPath = decodeURIComponent(path.slice(7)); // remove /media/
+      } catch {
+        return send(res, 400, { error: 'Invalid path' });
+      }
+      if (!relPath || relPath.includes('\0')) {
+        return send(res, 400, { error: 'Invalid path' });
+      }
+      const mediaBase = resolve(MEDIA_DIR);
+      const filePath = resolve(mediaBase, relPath);
+      if (!filePath.startsWith(mediaBase + sep) || !existsSync(filePath)) {
         return send(res, 404, { error: 'Not found' });
       }
-      const ext = extname(filePath).toLowerCase();
-      cors(res);
-      res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
-      createReadStream(filePath).pipe(res);
+      let mediaRoot;
+      let realFilePath;
+      try {
+        mediaRoot = realpathSync(mediaBase);
+        realFilePath = realpathSync(filePath);
+      } catch {
+        return send(res, 404, { error: 'Not found' });
+      }
+      if (!realFilePath.startsWith(mediaRoot + sep) || !statSync(realFilePath).isFile()) {
+        return send(res, 404, { error: 'Not found' });
+      }
+      const ext = extname(realFilePath).toLowerCase();
+      res.writeHead(200, {
+        'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      createReadStream(realFilePath).pipe(res);
       return;
     }
 
@@ -491,6 +514,9 @@ const server = http.createServer(async (req, res) => {
 
         const filename = filenameMatch[1];
         const ext = extname(filename).toLowerCase();
+        if (!ALLOWED_MEDIA_EXTS.has(ext)) {
+          return send(res, 400, { error: 'Unsupported media file extension' });
+        }
         const mediaId = randomUUID().slice(0, 12);
         const savedName = `${mediaId}${ext}`;
         const savedPath = resolve(MEDIA_DIR, savedName);
@@ -498,8 +524,7 @@ const server = http.createServer(async (req, res) => {
         const bodyData = part.slice(headerEnd + 4, part.lastIndexOf('\r\n'));
         writeFileSync(savedPath, bodyData, 'binary');
 
-        const mimeMatch = headers.match(/Content-Type:\s*(.+)/i);
-        const mime = mimeMatch ? mimeMatch[1].trim() : MIME_TYPES[ext] || 'application/octet-stream';
+        const mime = MIME_TYPES[ext] || 'application/octet-stream';
 
         const tweetIdx = parseInt(params.tweet_idx || '0', 10);
         stmts.insertMedia.run(mediaId, draft.id, tweetIdx, savedPath, mime);
@@ -666,14 +691,18 @@ const server = http.createServer(async (req, res) => {
     // ── feed + stats (proxy to VPS) ──────────────────────
 
     if (req.method === 'GET' && path === '/tweets') {
-      const count = params.count || 20;
-      const data = await vpsRequest('GET', `/tweets?count=${count}`);
+      const count = parseBoundedCount(params.count);
+      if (count === null) return send(res, 400, { error: 'Invalid count (must be integer 1..100)' });
+      const qs = new URLSearchParams({ count: String(count) });
+      const data = await vpsRequest('GET', `/tweets?${qs.toString()}`);
       return send(res, 200, data);
     }
 
     if (req.method === 'GET' && path === '/activity') {
-      const count = params.count || 20;
-      const data = await vpsRequest('GET', `/activity?count=${count}`);
+      const count = parseBoundedCount(params.count);
+      if (count === null) return send(res, 400, { error: 'Invalid count (must be integer 1..100)' });
+      const qs = new URLSearchParams({ count: String(count) });
+      const data = await vpsRequest('GET', `/activity?${qs.toString()}`);
       return send(res, 200, data);
     }
 
@@ -873,6 +902,9 @@ const server = http.createServer(async (req, res) => {
 
           const filename = filenameMatch[1];
           const ext = extname(filename).toLowerCase();
+          if (!ALLOWED_MEDIA_EXTS.has(ext)) {
+            return send(res, 400, { error: 'Unsupported media file extension' });
+          }
           const assetId = randomUUID().slice(0, 12);
           const savedName = `${assetId}${ext}`;
           const savedPath = resolve(ASSETS_DIR, savedName);
