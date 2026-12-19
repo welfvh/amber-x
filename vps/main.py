@@ -13,6 +13,7 @@ import uuid
 import sqlite3
 import logging
 import hashlib
+import hmac
 import base64
 import secrets
 import threading
@@ -72,11 +73,13 @@ REQUIRED_X_ENV_VARS = (
 )
 
 TWEET_ID_RE = re.compile(r"^[0-9]{1,30}$")
+ALLOWED_UPLOAD_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".mov", ".m4v"}
+PKCE_TTL_S = 600  # 10 min
 
 # ── auth middleware ──────────────────────────────────────────
 # Require Bearer token on all endpoints. Token set via XVP_AUTH_TOKEN env var.
 
-AUTH_EXEMPT_PATHS = {"/auth/callback", "/docs", "/openapi.json"}
+AUTH_EXEMPT_PATHS = {"/auth/callback"}
 
 
 def verify_token(request: Request):
@@ -87,12 +90,48 @@ def verify_token(request: Request):
     if not expected:
         raise HTTPException(500, "XVP_AUTH_TOKEN not configured")
     auth_header = request.headers.get("Authorization", "")
-    if not auth_header.startswith("Bearer ") or auth_header[7:] != expected:
+    if not auth_header.startswith("Bearer ") or not hmac.compare_digest(
+        auth_header[7:].encode("utf-8"), expected.encode("utf-8")
+    ):
         raise HTTPException(401, "Unauthorized")
 
 
-app = FastAPI(title="x-vibepoastry", version="1.0.0", dependencies=[Depends(verify_token)])
+def _validate_tweet_id(tweet_id: str) -> str:
+    if not TWEET_ID_RE.match(tweet_id):
+        raise HTTPException(400, "Invalid tweet ID")
+    return tweet_id
+
+
+def _resolve_upload_path(raw_path: str) -> Path:
+    if not isinstance(raw_path, str) or not raw_path or "\x00" in raw_path:
+        raise HTTPException(400, "Invalid media path")
+    upload_root = UPLOAD_DIR.resolve()
+    try:
+        resolved = Path(raw_path).resolve(strict=False)
+    except (OSError, ValueError):
+        raise HTTPException(400, "Invalid media path")
+    if not resolved.is_relative_to(upload_root) or not resolved.is_file():
+        raise HTTPException(400, "Invalid media path")
+    return resolved
+
+
+app = FastAPI(
+    title="x-vibepoastry",
+    version="1.0.0",
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+    dependencies=[Depends(verify_token)],
+)
 app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:3131"], allow_methods=["*"], allow_headers=["*"])
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Cache-Control", "no-store")
+    return response
 
 # xyz, the Light Phone III tool: post only (media upload + create post), with
 # its own tokens. A mounted app sits outside verify_token, and its tokens open
@@ -150,9 +189,24 @@ def _load_oauth2_tokens() -> dict | None:
 
 
 def _save_oauth2_tokens(tokens: dict):
-    """Persist OAuth 2.0 tokens to disk."""
+    """Persist OAuth 2.0 tokens atomically with 0600 permissions."""
     tokens["saved_at"] = datetime.now(timezone.utc).isoformat()
-    OAUTH2_TOKEN_FILE.write_text(json.dumps(tokens, indent=2))
+    DATA_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp_path = DATA_DIR / f".oauth2_tokens.{uuid.uuid4().hex}.tmp"
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(tokens, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, OAUTH2_TOKEN_FILE)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     log.info("OAuth 2.0 tokens saved")
 
 
@@ -177,8 +231,8 @@ def _refresh_oauth2_token(refresh_token: str) -> dict:
             "Authorization": f"Basic {credentials}",
         },
     )
-    resp = urllib.request.urlopen(req)
-    tokens = json.loads(resp.read())
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        tokens = json.loads(resp.read())
     _save_oauth2_tokens(tokens)
     return tokens
 
@@ -200,16 +254,16 @@ def _oauth2_api_request(url: str) -> dict:
     # First attempt with current access token
     req = urllib.request.Request(url, headers={"Authorization": f"Bearer {tokens['access_token']}"})
     try:
-        resp = urllib.request.urlopen(req)
-        return json.loads(resp.read())
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read())
     except urllib.error.HTTPError as e:
         if e.code == 401 and "refresh_token" in tokens:
             # Token expired — refresh and retry
             log.info("OAuth 2.0 token expired, refreshing...")
             new_tokens = _refresh_oauth2_token(tokens["refresh_token"])
             req2 = urllib.request.Request(url, headers={"Authorization": f"Bearer {new_tokens['access_token']}"})
-            resp2 = urllib.request.urlopen(req2)
-            return json.loads(resp2.read())
+            with urllib.request.urlopen(req2, timeout=30) as resp2:
+                return json.loads(resp2.read())
         raise
 
 
@@ -609,6 +663,12 @@ def _iso_dt(value) -> Optional[str]:
 
 def post_tweets(tweets: list[TweetPayload]) -> dict:
     """Post a tweet or thread via tweepy. Returns {url, id}."""
+    resolved_media_by_idx: list[list[Path]] = []
+    for tweet in tweets:
+        resolved_media_by_idx.append(
+            [_resolve_upload_path(path) for path in (tweet.media_paths or [])]
+        )
+
     check_budget(len(tweets) * PRICE_WRITE, essential=True)
     client = get_v2_client()
     api = None
@@ -616,16 +676,14 @@ def post_tweets(tweets: list[TweetPayload]) -> dict:
     previous_id = None
     first_id = None
 
-    for tweet in tweets:
+    for idx, tweet in enumerate(tweets):
         media_ids = []
-        if tweet.media_paths:
-            for path in tweet.media_paths:
-                if os.path.exists(path):
-                    if api is None:
-                        api = get_v1_api()
-                    media = api.media_upload(path)
-                    media_ids.append(media.media_id)
-                    log.info(f"Uploaded media: {path} -> {media.media_id}")
+        for resolved_path in resolved_media_by_idx[idx]:
+            if api is None:
+                api = get_v1_api()
+            media = api.media_upload(str(resolved_path))
+            media_ids.append(media.media_id)
+            log.info(f"Uploaded media: {resolved_path.name} -> {media.media_id}")
 
         kwargs = {"text": tweet.text or " "}
         if media_ids:
@@ -667,7 +725,7 @@ def execute_scheduled_post(schedule_id: str, tweets_json: str):
         with get_db() as db:
             db.execute(
                 "UPDATE schedule SET status='failed', error=? WHERE id=?",
-                (str(e), schedule_id),
+                ("Scheduled post failed", schedule_id),
             )
 
 
@@ -828,9 +886,10 @@ def status(live: bool = False):
     except HTTPException:
         raise
     except Exception as e:
+        log.error(f"Status live check failed: {e}")
         return {
             "ok": False,
-            "error": str(e),
+            "error": "Status check failed",
             "username": X_USERNAME,
             "user_id": X_USER_ID,
             "oauth2_authorized": oauth2_authorized,
@@ -841,7 +900,9 @@ def status(live: bool = False):
 @app.post("/upload")
 async def upload(file: UploadFile = File(...)):
     """Receive a media file, save to temp dir, return path for use in /post."""
-    ext = Path(file.filename).suffix or ".bin"
+    ext = Path(file.filename or "").suffix.lower()
+    if ext not in ALLOWED_UPLOAD_SUFFIXES:
+        raise HTTPException(400, "Disallowed file extension")
     filename = f"xvp_{uuid.uuid4().hex[:8]}{ext}"
     filepath = UPLOAD_DIR / filename
 
@@ -878,7 +939,7 @@ def post(req: PostRequest):
         raise
     except Exception as e:
         log.error(f"Post failed: {e}")
-        raise HTTPException(500, str(e))
+        raise HTTPException(500, "Internal server error")
     finally:
         with _post_lock:
             _posts_in_flight.discard(content_key)
@@ -887,6 +948,7 @@ def post(req: PostRequest):
 @app.post("/tweet/{tweet_id}/like")
 def like_tweet(tweet_id: str):
     """Like a tweet as @_welf."""
+    _validate_tweet_id(tweet_id)
     check_budget(PRICE_WRITE, essential=True)
     try:
         get_v2_client().like(tweet_id, user_auth=True)
@@ -896,12 +958,13 @@ def like_tweet(tweet_id: str):
         raise
     except Exception as e:
         log.error(f"Like failed for {tweet_id}: {e}")
-        raise HTTPException(500, str(e))
+        raise HTTPException(500, "Internal server error")
 
 
 @app.delete("/tweet/{tweet_id}/like")
 def unlike_tweet(tweet_id: str):
     """Remove a like."""
+    _validate_tweet_id(tweet_id)
     check_budget(PRICE_WRITE, essential=True)
     try:
         get_v2_client().unlike(tweet_id, user_auth=True)
@@ -911,12 +974,13 @@ def unlike_tweet(tweet_id: str):
         raise
     except Exception as e:
         log.error(f"Unlike failed for {tweet_id}: {e}")
-        raise HTTPException(500, str(e))
+        raise HTTPException(500, "Internal server error")
 
 
 @app.post("/tweet/{tweet_id}/retweet")
 def retweet_tweet(tweet_id: str):
     """Repost a tweet as @_welf."""
+    _validate_tweet_id(tweet_id)
     check_budget(PRICE_WRITE, essential=True)
     try:
         get_v2_client().retweet(tweet_id, user_auth=True)
@@ -926,12 +990,13 @@ def retweet_tweet(tweet_id: str):
         raise
     except Exception as e:
         log.error(f"Retweet failed for {tweet_id}: {e}")
-        raise HTTPException(500, str(e))
+        raise HTTPException(500, "Internal server error")
 
 
 @app.delete("/tweet/{tweet_id}/retweet")
 def unretweet_tweet(tweet_id: str):
     """Undo a repost."""
+    _validate_tweet_id(tweet_id)
     check_budget(PRICE_WRITE, essential=True)
     try:
         get_v2_client().unretweet(tweet_id, user_auth=True)
@@ -941,12 +1006,13 @@ def unretweet_tweet(tweet_id: str):
         raise
     except Exception as e:
         log.error(f"Unretweet failed for {tweet_id}: {e}")
-        raise HTTPException(500, str(e))
+        raise HTTPException(500, "Internal server error")
 
 
 @app.delete("/tweet/{tweet_id}")
 def delete_tweet(tweet_id: str):
     """Delete a tweet by ID."""
+    _validate_tweet_id(tweet_id)
     check_budget(PRICE_WRITE, essential=True)
     try:
         client = get_v2_client()
@@ -959,7 +1025,7 @@ def delete_tweet(tweet_id: str):
         raise
     except Exception as e:
         log.error(f"Delete failed: {e}")
-        raise HTTPException(500, str(e))
+        raise HTTPException(500, "Internal server error")
 
 
 @app.post("/schedule")
@@ -967,6 +1033,9 @@ def schedule(req: ScheduleRequest):
     """Schedule a post for a future time."""
     if not req.tweets:
         raise HTTPException(400, "No tweets provided")
+    for tweet in req.tweets:
+        for path in (tweet.media_paths or []):
+            _resolve_upload_path(path)
 
     schedule_id = uuid.uuid4().hex[:12]
     scheduled_dt = datetime.fromisoformat(req.scheduled_at)
@@ -1191,7 +1260,7 @@ def tweets(
         raise
     except Exception as e:
         log.error(f"Tweets fetch failed: {e}")
-        raise HTTPException(500, str(e))
+        raise HTTPException(500, "Internal server error")
 
 
 @app.post("/tweets/hydrate")
@@ -1236,7 +1305,7 @@ def hydrate_tweets(req: HydrateRequest):
         except urllib.error.HTTPError as e:
             body = e.read().decode("utf-8", errors="replace")
             log.error(f"Hydrate failed: {e.code} {body}")
-            raise HTTPException(e.code, f"X API error: {body}")
+            raise HTTPException(e.code, "X API error")
 
         normalized = _normalize_x_payload(data)
         _tweet_cache_put_many(normalized)
@@ -1355,7 +1424,7 @@ def timeline(
         raise
     except Exception as e:
         log.error(f"Timeline fetch failed: {e}")
-        raise HTTPException(500, str(e))
+        raise HTTPException(500, "Internal server error")
 
 
 @app.get("/activity")
@@ -1433,7 +1502,7 @@ def activity(count: int = 20, refresh: bool = False):
         raise
     except Exception as e:
         log.error(f"Activity fetch failed: {e}")
-        raise HTTPException(500, str(e))
+        raise HTTPException(500, "Internal server error")
 
 
 @app.get("/search")
@@ -1512,7 +1581,7 @@ def search(q: str, count: int = 25, refresh: bool = False):
         raise
     except Exception as e:
         log.error(f"Search failed: {e}")
-        raise HTTPException(500, str(e))
+        raise HTTPException(500, "Internal server error")
 
 
 @app.get("/stats")
@@ -1582,7 +1651,7 @@ def stats(refresh: bool = False):
         raise
     except Exception as e:
         log.error(f"Stats fetch failed: {e}")
-        raise HTTPException(500, str(e))
+        raise HTTPException(500, "Internal server error")
 
 
 # ── OAuth 2.0 PKCE auth routes ───────────────────────────────
@@ -1602,16 +1671,18 @@ def auth_init():
     state = secrets.token_urlsafe(32)
 
     # Store PKCE state for callback
+    _pkce_state.clear()
     _pkce_state["code_verifier"] = code_verifier
     _pkce_state["state"] = state
+    _pkce_state["created_at"] = time.time()
 
     auth_url = (
         f"https://twitter.com/i/oauth2/authorize?"
-        f"response_type=code&client_id={OAUTH2_CLIENT_ID}"
-        f"&redirect_uri={urllib.parse.quote(OAUTH2_REDIRECT_URI)}"
-        f"&scope={urllib.parse.quote(OAUTH2_SCOPES)}"
-        f"&state={state}"
-        f"&code_challenge={code_challenge}"
+        f"response_type=code&client_id={urllib.parse.quote(OAUTH2_CLIENT_ID, safe='')}"
+        f"&redirect_uri={urllib.parse.quote(OAUTH2_REDIRECT_URI, safe='')}"
+        f"&scope={urllib.parse.quote(OAUTH2_SCOPES, safe='')}"
+        f"&state={urllib.parse.quote(state, safe='')}"
+        f"&code_challenge={urllib.parse.quote(code_challenge, safe='')}"
         f"&code_challenge_method=S256"
     )
 
@@ -1621,14 +1692,26 @@ def auth_init():
 @app.get("/auth/callback", dependencies=[])
 def auth_callback(code: str = "", state: str = "", error: str = ""):
     """OAuth 2.0 callback — exchanges auth code for tokens."""
+    pkce = dict(_pkce_state)
+    _pkce_state.clear()
+
     if error:
-        raise HTTPException(400, f"Auth error: {error}")
+        log.warning(f"OAuth 2.0 callback error: {error}")
+        raise HTTPException(400, "Authorization failed")
     if not code:
         raise HTTPException(400, "No authorization code received")
-    if state != _pkce_state.get("state"):
+
+    created_at = pkce.get("created_at")
+    if not isinstance(created_at, (int, float)) or (time.time() - created_at) > PKCE_TTL_S:
+        raise HTTPException(400, "PKCE state expired — call /auth/init first")
+
+    expected_state = pkce.get("state") or ""
+    if not expected_state or not hmac.compare_digest(
+        state.encode("utf-8"), expected_state.encode("utf-8")
+    ):
         raise HTTPException(400, "State mismatch — possible CSRF")
 
-    code_verifier = _pkce_state.get("code_verifier")
+    code_verifier = pkce.get("code_verifier")
     if not code_verifier:
         raise HTTPException(400, "No PKCE state found — call /auth/init first")
 
@@ -1655,15 +1738,17 @@ def auth_callback(code: str = "", state: str = "", error: str = ""):
     )
 
     try:
-        resp = urllib.request.urlopen(req)
-        tokens = json.loads(resp.read())
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            tokens = json.loads(resp.read())
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", errors="replace")
         log.error(f"Token exchange failed: {e.code} {body}")
-        raise HTTPException(500, f"Token exchange failed: {body}")
+        raise HTTPException(500, "Token exchange failed")
+    except Exception as e:
+        log.error(f"Token exchange failed: {e}")
+        raise HTTPException(500, "Token exchange failed")
 
     _save_oauth2_tokens(tokens)
-    _pkce_state.clear()
 
     return {"ok": True, "message": "OAuth 2.0 authorized! Bookmarks endpoint is now available."}
 
@@ -1712,7 +1797,7 @@ def bookmarks(
         except urllib.error.HTTPError as e:
             body = e.read().decode("utf-8", errors="replace")
             log.error(f"Bookmarks minimal probe failed: {e.code} {body}")
-            raise HTTPException(e.code, f"X API error: {body}")
+            raise HTTPException(e.code, "X API error")
 
         rows = data.get("data") or []
         post_ids = [tw["id"] for tw in rows if tw.get("id")]
@@ -1741,7 +1826,7 @@ def bookmarks(
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", errors="replace")
         log.error(f"Bookmarks failed: {e.code} {body}")
-        raise HTTPException(e.code, f"X API error: {body}")
+        raise HTTPException(e.code, "X API error")
 
     items = _normalize_x_payload(data)
     _tweet_cache_put_many(items)
@@ -1757,4 +1842,4 @@ def bookmarks(
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8142)
+    uvicorn.run(app, host="127.0.0.1", port=8142)

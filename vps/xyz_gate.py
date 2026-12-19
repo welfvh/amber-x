@@ -304,6 +304,14 @@ xyz_app = FastAPI(
 )
 
 
+@xyz_app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
+
 @xyz_app.exception_handler(GateError)
 def _gate_error(_request: Request, exc: GateError):
     return JSONResponse(status_code=exc.status, content={"error": exc.code, "detail": exc.detail, **exc.extra})
