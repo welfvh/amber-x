@@ -17,6 +17,7 @@ EnvironmentFile=/opt/x-vibepoastry/.env
 Environment=XVP_DATA_DIR=/var/lib/x-vibepoastry
 StateDirectory=x-vibepoastry
 StateDirectoryMode=0700
+UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
 PrivateDevices=true

@@ -1316,7 +1316,7 @@
     const imgs = cardImages.get(cardId) || [];
     strip.innerHTML = imgs.map((img, i) => `
       <div class="img-thumb">
-        <img src="${img.preview}" alt="${esc(img.name)}">
+        <img src="${safePreviewSrc(img)}" alt="${esc(img.name)}">
         <button class="img-remove" onclick="removeImage(${cardId},${i})" title="Remove">\u00d7</button>
       </div>
     `).join('');
@@ -1392,7 +1392,7 @@
     }
     chip.innerHTML = `
       <span class="ctx-label">${composeCtx.type === 'reply' ? 'Replying to' : 'Quoting'} @${esc(composeCtx.username)}</span>
-      <span class="ctx-text"><a href="https://x.com/${esc(composeCtx.username)}/status/${composeCtx.id}" target="_blank" rel="noopener">view tweet ↗</a></span>
+      <span class="ctx-text"><a href="https://x.com/${esc(composeCtx.username)}/status/${esc(composeCtx.id)}" target="_blank" rel="noopener">view tweet ↗</a></span>
       <button onclick="clearComposeCtx()" title="Remove">✕</button>`;
   }
 
@@ -1607,15 +1607,15 @@
 
       return `
         <div class="draft-item">
-          <span class="draft-status ${statusClass}">${statusClass}${isThread ? ` \u00b7 ${thread.length} tweets` : ''}</span>
+          <span class="draft-status ${esc(statusClass)}">${esc(statusClass)}${isThread ? ` \u00b7 ${thread.length} tweets` : ''}</span>
           <div class="draft-body">${esc(preview.slice(0, 200))}${preview.length > 200 ? '\u2026' : ''}</div>
-          <div class="draft-meta">${d.created_at || ''}</div>
+          <div class="draft-meta">${esc(d.created_at || '')}</div>
           <div class="draft-actions">
-            <button class="btn btn-outline" onclick="editDraft('${d.id}')">Edit</button>
-            <button class="btn btn-ghost" onclick="jamDraft('${d.id}')">Jam</button>
-            <button class="btn btn-outline" onclick="scheduleDraft('${d.id}')">Schedule</button>
-            <button class="btn btn-primary" onclick="postDraft('${d.id}')" style="font-size:12px;padding:5px 12px;">Post</button>
-            <button class="btn btn-danger" onclick="deleteDraft('${d.id}')">Delete</button>
+            <button class="btn btn-outline" onclick="editDraft('${esc(d.id)}')">Edit</button>
+            <button class="btn btn-ghost" onclick="jamDraft('${esc(d.id)}')">Jam</button>
+            <button class="btn btn-outline" onclick="scheduleDraft('${esc(d.id)}')">Schedule</button>
+            <button class="btn btn-primary" onclick="postDraft('${esc(d.id)}')" style="font-size:12px;padding:5px 12px;">Post</button>
+            <button class="btn btn-danger" onclick="deleteDraft('${esc(d.id)}')">Delete</button>
           </div>
         </div>
       `;
@@ -1656,7 +1656,7 @@
       thread.forEach(t => {
         const cid = addCard(t.text || '');
         if (t.media && t.media.length) {
-          cardImages.set(cid, t.media.map(m => ({ ...m, preview: `data:${m.mimeType};base64,${m.data}` })));
+          cardImages.set(cid, t.media.map(m => ({ ...m, preview: safeImgDataUrl(m.mimeType, m.data) })));
           renderImageStrip(cid);
         }
       });
@@ -1842,10 +1842,13 @@
 
   function tweetMedia(media) {
     if (!media || !media.length) return '';
-    const cls = media.length === 1 ? 'tweet-media single' : 'tweet-media';
-    return `<div class="${cls}">` +
-      media.map(m => `<img src="${esc(m.url)}" alt="${esc(m.alt || '')}" loading="lazy">`).join('') +
-      `</div>`;
+    const imgs = media.map(m => {
+      const src = safeUrl(m.url);
+      return src ? `<img src="${src}" alt="${esc(m.alt || '')}" loading="lazy">` : '';
+    }).filter(Boolean);
+    if (!imgs.length) return '';
+    const cls = imgs.length === 1 ? 'tweet-media single' : 'tweet-media';
+    return `<div class="${cls}">${imgs.join('')}</div>`;
   }
 
   // \u2500\u2500 X-exact tweet rendering \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
@@ -1871,9 +1874,11 @@
       if (!u || !u.url) continue;
       const eu = esc(u.url);
       if (!html.includes(eu)) continue;
-      const href = esc(u.expanded_url || u.url);
+      const href = safeUrl(u.expanded_url) || safeUrl(u.url);
       const disp = esc(u.display_url || u.expanded_url || u.url);
-      html = html.split(eu).join(`<a href="${href}" target="_blank" rel="noopener">${disp}</a>`);
+      if (href) {
+        html = html.split(eu).join(`<a href="${href}" target="_blank" rel="noopener">${disp}</a>`);
+      }
     }
     // bare URLs not covered by entities (e.g. stale cache without urls[])
     html = html.replace(/(^|[^"'>])(https?:\/\/(?:[^\s<&]|&(?!quot;|#39;))+)/g, (m, pre, url) =>
@@ -1912,20 +1917,23 @@
     const username = t.author_username || (myProfile && myProfile.username) || '_welf';
     const name = t.author_name || (!t.author_username && myProfile && myProfile.name) || username;
     const avatar = t.author_image || (!t.author_username && myProfile && myProfile.avatar) || null;
-    const avatarHtml = avatar
-      ? `<img class="tw-avatar" src="${esc(avatar.replace('_normal', '_bigger'))}" alt="" loading="lazy">`
+    const avatarSrc = avatar ? safeUrl(avatar.replace('_normal', '_bigger')) : '';
+    const avatarHtml = avatarSrc
+      ? `<img class="tw-avatar" src="${avatarSrc}" alt="" loading="lazy">`
       : `<div class="tw-avatar">${esc((name[0] || 'W').toUpperCase())}</div>`;
     const key = String(t.id);
     const liked = likedState.get(key), rted = rtState.get(key);
     const m = t.metrics || {};
-    const url = `https://x.com/${esc(username)}/status/${t.id}`;
+    const tidEsc = esc(String(t.id ?? ''));
+    const userEsc = esc(username);
+    const url = `https://x.com/${userEsc}/status/${tidEsc}`;
     return `
-      <article class="tweet-item" data-tweet-id="${t.id}">
+      <article class="tweet-item" data-tweet-id="${tidEsc}">
         ${avatarHtml}
         <div class="tw-main">
           <div class="tw-head">
             <span class="tw-name">${esc(name)}</span>
-            <span class="tw-handle">@${esc(username)}</span>
+            <span class="tw-handle">@${userEsc}</span>
             <span class="tw-dot">\u00B7</span>
             <a class="tw-time" href="${url}" target="_blank" rel="noopener" title="Open on X">${xTime(t.created_at)}</a>
           </div>
@@ -1933,13 +1941,13 @@
           ${tweetMedia(t.media)}
           ${extra}
           <div class="tw-actions">
-            <button class="tw-act reply" title="Reply" onclick="startReply('${t.id}', '${esc(username)}')">
+            <button class="tw-act reply" title="Reply" onclick="startReply('${tidEsc}', '${userEsc}')">
               <span class="ico">${SVG.reply}</span><span>${fmtNum(m.replies || 0)}</span>
             </button>
-            <button class="tw-act rt${rted ? ' on' : ''}" title="Repost" data-count="${m.retweets || 0}" onclick="openRtMenu(event, '${t.id}', '${esc(username)}')">
+            <button class="tw-act rt${rted ? ' on' : ''}" title="Repost" data-count="${m.retweets || 0}" onclick="openRtMenu(event, '${tidEsc}', '${userEsc}')">
               <span class="ico">${SVG.rt}</span><span>${fmtNum((m.retweets || 0) + (rted ? 1 : 0))}</span>
             </button>
-            <button class="tw-act like${liked ? ' on' : ''}" title="Like" data-count="${m.likes || 0}" onclick="toggleLike('${t.id}', this)">
+            <button class="tw-act like${liked ? ' on' : ''}" title="Like" data-count="${m.likes || 0}" onclick="toggleLike('${tidEsc}', this)">
               <span class="ico">${liked ? SVG.likeFill : SVG.like}</span><span>${fmtNum((m.likes || 0) + (liked ? 1 : 0))}</span>
             </button>
             ${m.impressions != null
@@ -1986,8 +1994,8 @@
     const menu = document.createElement('div');
     menu.className = 'rt-menu';
     menu.innerHTML = `
-      <button onclick="doRepost('${id}', event)">${SVG.rt} ${rted ? 'Undo repost' : 'Repost'}</button>
-      <button onclick="startQuote('${id}', '${username}')">${SVG.quote} Quote</button>`;
+      <button onclick="doRepost('${esc(String(id))}', event)">${SVG.rt} ${rted ? 'Undo repost' : 'Repost'}</button>
+      <button onclick="startQuote('${esc(String(id))}', '${esc(username)}')">${SVG.quote} Quote</button>`;
     document.body.appendChild(menu);
     const r = ev.currentTarget.getBoundingClientRect();
     menu.style.left = Math.min(r.left, innerWidth - 180) + 'px';
@@ -2065,7 +2073,7 @@
         const done = (data.mentions || []).filter(m => m.done);
         const card = m => `<div class="mention-card${m.done ? ' done' : ''}">${tweetCard(m, `
           <div class="mention-actions">
-            <button class="done-toggle" onclick="toggleReplyDone('${m.id}', ${!m.done})">${m.done ? 'undo' : 'mark replied'}</button>
+            <button class="done-toggle" onclick="toggleReplyDone('${esc(String(m.id))}', ${!m.done})">${m.done ? 'undo' : 'mark replied'}</button>
           </div>`)}</div>`;
         el.innerHTML =
           (open.length ? `<div class="feed-stream">${open.map(card).join('')}</div>` : '<div class="empty-state">Inbox zero \u2014 no replies owed \uD83C\uDF89</div>') +
@@ -2107,8 +2115,8 @@
           <div class="plain-card suggestion-card">
             ${d.thread.map(t => `<div class="tweet-text">${esc(t.text)}</div>`).join('<hr style="border:none;border-top:1px solid var(--border);margin:8px 0;">')}
             <div class="suggestion-actions">
-              <button class="btn btn-primary" style="font-size:12px; padding:5px 12px;" onclick="promoteSuggestion('${d.id}')">\u2192 Compose</button>
-              <button class="btn btn-outline" style="font-size:12px; padding:5px 12px;" onclick="deleteSuggestion('${d.id}')">Dismiss</button>
+              <button class="btn btn-primary" style="font-size:12px; padding:5px 12px;" onclick="promoteSuggestion('${esc(d.id)}')">\u2192 Compose</button>
+              <button class="btn btn-outline" style="font-size:12px; padding:5px 12px;" onclick="deleteSuggestion('${esc(d.id)}')">Dismiss</button>
             </div>
           </div>`).join('') || '<div class="empty-state">No AI suggestions yet \u2014 the idea machine fills this tab</div>';
 
@@ -2198,21 +2206,22 @@
         const tweets = JSON.parse(item.tweets_json || '[]');
         const preview = tweets[0]?.text || '(empty)';
         const countdown = item.status === 'pending' ? getCountdown(item.scheduled_at) : '';
+        const tweetUrl = safeUrl(item.tweet_url);
 
         return `
           <div class="queue-item">
-            <span class="queue-status ${item.status}">${item.status}</span>
-            ${countdown ? `<span class="queue-countdown">${countdown}</span>` : ''}
-            <div class="queue-time">Scheduled: ${fmtDate(item.scheduled_at)}</div>
+            <span class="queue-status ${esc(item.status)}">${esc(item.status)}</span>
+            ${countdown ? `<span class="queue-countdown">${esc(countdown)}</span>` : ''}
+            <div class="queue-time">Scheduled: ${esc(fmtDate(item.scheduled_at))}</div>
             <div class="draft-body">${esc(preview.slice(0, 200))}</div>
-            ${item.tweet_url ? `<div class="draft-meta"><a href="${item.tweet_url}" target="_blank">${item.tweet_url}</a></div>` : ''}
+            ${tweetUrl ? `<div class="draft-meta"><a href="${tweetUrl}" target="_blank" rel="noopener">${tweetUrl}</a></div>` : ''}
             ${item.error ? `<div class="draft-meta" style="color:var(--danger)">Error: ${esc(item.error)}</div>` : ''}
-            ${item.status === 'pending' ? `<div class="draft-actions"><button class="btn btn-danger" onclick="cancelScheduled('${item.id}')">Cancel</button></div>` : ''}
+            ${item.status === 'pending' ? `<div class="draft-actions"><button class="btn btn-danger" onclick="cancelScheduled('${esc(item.id)}')">Cancel</button></div>` : ''}
           </div>
         `;
       }).join('');
     } catch (e) {
-      document.getElementById('queueList').innerHTML = `<div class="empty-state">Could not load queue: ${e.message}</div>`;
+      document.getElementById('queueList').innerHTML = `<div class="empty-state">Could not load queue: ${esc(e.message)}</div>`;
     }
   }
 
@@ -2240,12 +2249,12 @@
       const imgEl = document.getElementById('imageAssets');
       if (images.length) {
         imgEl.innerHTML = images.map(a => {
-          const src = a.file_path ? `${API}/media/assets/${a.file_path.split('/').pop()}` : '';
+          const src = a.file_path ? `${API}/media/assets/${encodeURIComponent(a.file_path.split('/').pop())}` : '';
           return `
             <div class="asset-card">
-              <img src="${src}" alt="${esc(a.title || '')}">
+              <img src="${esc(src)}" alt="${esc(a.title || '')}">
               <div class="asset-info">${esc(a.title || 'Untitled')}</div>
-              <button class="asset-del" onclick="deleteAsset('${a.id}')" title="Delete">\u00d7</button>
+              <button class="asset-del" onclick="deleteAsset('${esc(a.id)}')" title="Delete">\u00d7</button>
             </div>
           `;
         }).join('');
@@ -2259,7 +2268,7 @@
           <div class="text-asset">
             ${a.title ? `<div class="text-asset-title">${esc(a.title)}</div>` : ''}
             <div class="text-asset-body">${esc(a.content || '')}</div>
-            <button class="asset-del" style="display:flex;top:8px;right:8px;" onclick="deleteAsset('${a.id}')" title="Delete">\u00d7</button>
+            <button class="asset-del" style="display:flex;top:8px;right:8px;" onclick="deleteAsset('${esc(a.id)}')" title="Delete">\u00d7</button>
           </div>
         `).join('');
       } else {
@@ -2270,7 +2279,7 @@
         imgEl.innerHTML = '<div class="empty-state">No assets yet</div>';
       }
     } catch (e) {
-      document.getElementById('imageAssets').innerHTML = `<div class="empty-state">Could not load assets: ${e.message}</div>`;
+      document.getElementById('imageAssets').innerHTML = `<div class="empty-state">Could not load assets: ${esc(e.message)}</div>`;
     }
   }
 
@@ -2328,9 +2337,25 @@
     return d.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
 
-  // Third-party URLs (Are.na blocks) reach src/href only as http(s).
+  // Third-party URLs (Are.na blocks, tweet entities, media, avatars) reach src/href only as http(s).
   function safeUrl(u) {
     return /^https?:\/\//i.test(u || '') ? esc(u) : '';
+  }
+
+  const SAFE_IMG_MIME_RE = /^image\/(png|jpeg|jpg|webp|gif)$/i;
+  const SAFE_B64_RE = /^[A-Za-z0-9+/=_\s-]+$/;
+
+  function safeImgDataUrl(mimeType, data) {
+    if (!SAFE_IMG_MIME_RE.test(mimeType || '') || !SAFE_B64_RE.test(data || '')) return '';
+    return `data:${mimeType.toLowerCase()};base64,${data}`;
+  }
+
+  function safePreviewSrc(img) {
+    if (typeof img?.preview === 'string' && /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=_\s-]+$/i.test(img.preview)) {
+      return esc(img.preview);
+    }
+    if (img?.mimeType && img?.data) return esc(safeImgDataUrl(img.mimeType, img.data));
+    return '';
   }
 
   function fmtNum(n) {

@@ -866,3 +866,168 @@ def test_spend_endpoint_summary_and_30_day_window(env):
     assert s["hydrated_tweets"] == 2
     assert s["response_cache_rows"] == 0
     assert s["cache"] == {"hydrated_tweets": 2, "response_cache_rows": 0}
+
+
+# ── 11. Security hardening regressions ────────────────────────
+
+
+def test_security_docs_disabled_and_headers_present(env):
+    c = env.client
+    for path in ("/docs", "/redoc", "/openapi.json"):
+        assert c.get(path).status_code == 404
+        assert c.get(path, headers=auth_headers()).status_code == 404
+
+    r = c.get("/spend", headers=auth_headers())
+    assert r.status_code == 200
+    assert r.headers.get("x-content-type-options") == "nosniff"
+    assert r.headers.get("cache-control") == "no-store"
+
+    rx = c.get("/xyz/ping", headers=auth_headers(XYZ_POST_TOKEN))
+    assert rx.status_code == 200
+    assert rx.headers.get("x-content-type-options") == "nosniff"
+    assert rx.headers.get("cache-control") == "no-store"
+
+
+def test_auth_non_ascii_bearer_returns_401(env):
+    from fastapi import HTTPException
+    from starlette.datastructures import URL
+
+    r = env.client.get("/spend", headers=[(b"authorization", b"Bearer t\xe9st")])
+    assert r.status_code == 401
+
+    fake_req = SimpleNamespace(
+        url=URL("http://testserver/spend"),
+        headers={"Authorization": "Bearer t\u00e9st"},
+    )
+    with pytest.raises(HTTPException) as exc:
+        env.main.verify_token(fake_req)
+    assert exc.value.status_code == 401
+
+
+def test_media_paths_traversal_rejected_on_post_and_schedule(env, monkeypatch):
+    c = env.client
+    outside_file = env.tmp_path / "secret.txt"
+    outside_file.write_text("top-secret")
+
+    upload_dir = env.main.UPLOAD_DIR
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    symlink_file = upload_dir / "escape.png"
+    symlink_file.symlink_to(outside_file)
+    missing_file = upload_dir / "missing.png"
+
+    future = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+    bad_paths = [
+        str(outside_file),
+        str(upload_dir / ".." / "secret.txt"),
+        str(symlink_file),
+        str(missing_file),
+        str(upload_dir),
+    ]
+    for bad in bad_paths:
+        rp = c.post(
+            "/post",
+            json={"tweets": [{"text": "hello", "media_paths": [bad]}]},
+            headers=auth_headers(),
+        )
+        assert rp.status_code == 400, f"/post should reject {bad}"
+
+        rs = c.post(
+            "/schedule",
+            json={"tweets": [{"text": "hello", "media_paths": [bad]}], "scheduled_at": future},
+            headers=auth_headers(),
+        )
+        assert rs.status_code == 400, f"/schedule should reject {bad}"
+
+    assert env.tweepy.count("create_tweet") == 0
+
+    # Valid file inside UPLOAD_DIR succeeds
+    valid_file = upload_dir / "ok.png"
+    valid_file.write_bytes(b"\x89PNG\r\n\x1a\n")
+    fake_api = SimpleNamespace(media_upload=lambda _p: SimpleNamespace(media_id="media_123"))
+    monkeypatch.setattr(env.main, "get_v1_api", lambda: fake_api)
+
+    r_ok = c.post(
+        "/post",
+        json={"tweets": [{"text": "with img", "media_paths": [str(valid_file)]}]},
+        headers=auth_headers(),
+    )
+    assert r_ok.status_code == 200
+    assert env.tweepy.count("create_tweet") == 1
+
+
+def test_invalid_tweet_id_rejected_on_tweet_routes(env):
+    c = env.client
+    for bad_id in ("abc", "123;drop", "1" * 31):
+        assert c.post(f"/tweet/{bad_id}/like", headers=auth_headers()).status_code == 400
+        assert c.delete(f"/tweet/{bad_id}/like", headers=auth_headers()).status_code == 400
+        assert c.post(f"/tweet/{bad_id}/retweet", headers=auth_headers()).status_code == 400
+        assert c.delete(f"/tweet/{bad_id}/retweet", headers=auth_headers()).status_code == 400
+        assert c.delete(f"/tweet/{bad_id}", headers=auth_headers()).status_code == 400
+
+
+def test_upload_extension_allowlist(env):
+    c = env.client
+    for bad_name in ("shell.html", "xss.svg", "run.js", "noext"):
+        r = c.post(
+            "/upload",
+            files={"file": (bad_name, b"data", "application/octet-stream")},
+            headers=auth_headers(),
+        )
+        assert r.status_code == 400, f"/upload should reject {bad_name}"
+
+    for ok_name in ("pic.png", "PHOTO.JPG", "clip.mp4"):
+        r = c.post(
+            "/upload",
+            files={"file": (ok_name, b"data", "application/octet-stream")},
+            headers=auth_headers(),
+        )
+        assert r.status_code == 200, f"/upload should allow {ok_name}"
+        assert Path(r.json()["path"]).is_relative_to(env.main.UPLOAD_DIR)
+
+
+def test_oauth2_pkce_state_ttl_clear_and_token_mode(env, monkeypatch):
+    c = env.client
+    monkeypatch.setattr(env.main, "OAUTH2_CLIENT_ID", "id with space&x=1")
+    r_init = c.get("/auth/init", headers=auth_headers())
+    assert r_init.status_code == 200
+    assert "client_id=id%20with%20space%26x%3D1" in r_init.json()["auth_url"]
+
+    # State mismatch clears _pkce_state
+    r_bad = c.get("/auth/callback?code=abc&state=wrong")
+    assert r_bad.status_code == 400
+    assert env.main._pkce_state == {}
+
+    # Expired PKCE state rejected and cleared
+    c.get("/auth/init", headers=auth_headers())
+    valid_state = env.main._pkce_state["state"]
+    env.clock.advance(env.main.PKCE_TTL_S + 1)
+    r_exp = c.get(f"/auth/callback?code=abc&state={valid_state}")
+    assert r_exp.status_code == 400
+    assert env.main._pkce_state == {}
+
+    # Empty state rejected when _pkce_state is empty
+    assert c.get("/auth/callback?code=abc&state=").status_code == 400
+
+    # Atomic save writes mode 0o600
+    env.main._save_oauth2_tokens({"access_token": "tok_new"})
+    mode = env.main.OAUTH2_TOKEN_FILE.stat().st_mode & 0o777
+    assert mode == 0o600
+
+
+def test_unexpected_errors_do_not_leak_details(env, monkeypatch):
+    c = env.client
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("secret-internal-token-leak")
+
+    monkeypatch.setattr(env.tweepy, "get_users_tweets", _boom)
+    monkeypatch.setattr(env.tweepy, "get_me", _boom)
+
+    r_tweets = c.get("/tweets", headers=auth_headers())
+    assert r_tweets.status_code == 500
+    assert "secret-internal-token-leak" not in r_tweets.text
+
+    r_status = c.get("/status?live=1", headers=auth_headers())
+    assert r_status.status_code == 200
+    assert r_status.json()["ok"] is False
+    assert "secret-internal-token-leak" not in r_status.text
