@@ -157,6 +157,38 @@ def test_post_succeeds_when_ledger_and_cache_fail_afterwards(env, monkeypatch):
     assert len(calls) == 2
 
 
+@pytest.mark.parametrize("fallback_available", [True, False])
+def test_failed_ledger_insert_cannot_free_up_an_accepted_write(env, monkeypatch, fallback_available):
+    main = env.main
+    monkeypatch.setattr(main, "DAILY_CAP_USD", main.PRICE_WRITE)
+    calls = writer(env, "1", "2")
+    with main.get_cache_db() as db:
+        db.execute("""CREATE TRIGGER reject_charge BEFORE INSERT ON spend_log
+                      BEGIN SELECT RAISE(ABORT, 'ledger unavailable'); END""")
+
+        if not fallback_available:
+            db.execute("""CREATE TRIGGER reject_hold BEFORE INSERT ON spend_holds
+                          BEGIN SELECT RAISE(ABORT, 'read only'); END""")
+
+    assert post(env, "accepted").status_code == 200
+    with main.get_cache_db() as db:
+        assert db.execute("SELECT COUNT(*) FROM spend_holds").fetchone()[0] == int(fallback_available)
+    assert post(env, "over cap").status_code == 429
+    assert len(calls) == 1
+    summary = env.client.get("/spend", headers=auth_headers()).json()
+    assert summary["held_usd"] == main.PRICE_WRITE
+    assert summary["remaining_usd"] == 0
+    env.clock.advance(86400)
+    assert post(env, "tomorrow").status_code == 200
+
+
+def test_failed_read_ledger_holds_expanded_response_charge(env, monkeypatch):
+    monkeypatch.setattr(env.main, "record_spend", broken)
+    response = env.client.post("/tweets/hydrate", json={"ids": ["101"]}, headers=auth_headers())
+    assert response.status_code == 200
+    assert env.main._today_spent_usd() == pytest.approx(0.030)
+
+
 def test_partial_thread_names_what_is_already_public(env):
     writer(env, "111", x_rate_limit())
     r = post(env, "one", "two", "three")

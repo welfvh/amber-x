@@ -320,6 +320,12 @@ def init_cache_db():
             resource_id TEXT NOT NULL,
             PRIMARY KEY (utc_day, kind, resource_id)
         );
+        CREATE TABLE IF NOT EXISTS spend_holds (
+            utc_day TEXT NOT NULL,
+            endpoint TEXT NOT NULL,
+            est_usd REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_spend_holds_day ON spend_holds(utc_day);
         CREATE TABLE IF NOT EXISTS spend_log (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             ts REAL NOT NULL,
@@ -357,6 +363,29 @@ def _utc_day(ts: Optional[float] = None) -> str:
     return dt.strftime("%Y-%m-%d")
 
 
+# Last resort if even the fallback table cannot be written.
+_memory_holds: dict[str, float] = {}
+
+
+def _held_usd(db, day: str) -> float:
+    row = db.execute(
+        "SELECT COALESCE(SUM(est_usd), 0.0) FROM spend_holds WHERE utc_day = ?", (day,)
+    ).fetchone()
+    return float(row[0]) + _memory_holds.get(day, 0.0)
+
+
+def _hold_charge(day: str, endpoint: str, amount: float) -> None:
+    # Keep the charge independent of the thread reservation, which expires on return.
+    with _cache_lock:
+        try:
+            with get_cache_db() as db:
+                db.execute("INSERT INTO spend_holds (utc_day, endpoint, est_usd) VALUES (?, ?, ?)",
+                           (day, endpoint, amount))
+        except Exception:
+            _memory_holds[day] = _memory_holds.get(day, 0.0) + amount
+            log.exception("Spend hold for %s is in memory only", endpoint)
+
+
 def _today_spent_usd(utc_day: Optional[str] = None) -> float:
     day = utc_day or _utc_day()
     with get_cache_db() as db:
@@ -364,7 +393,7 @@ def _today_spent_usd(utc_day: Optional[str] = None) -> float:
             "SELECT COALESCE(SUM(est_usd), 0.0) AS total FROM spend_log WHERE utc_day = ?",
             (day,),
         ).fetchone()
-    return float(row["total"]) if row else 0.0
+        return float(row["total"]) + _held_usd(db, day)
 
 
 # Estimates of calls that passed check_budget and have not finished, per thread.
@@ -476,13 +505,16 @@ def record_spend(
     }
 
 
-def _record_write(endpoint: str) -> None:
-    """record_spend for a write X already accepted. A ledger failure must not
-    turn that success into an error: the caller would retry and write twice."""
+def _settle_spend(endpoint: str, *, post_ids=(), user_ids=(), writes: int = 0) -> None:
+    """Preserve accepted work even if the ledger fails. Retrying could publish twice."""
+    day = _utc_day()
     try:
-        record_spend(endpoint, writes=1)
+        record_spend(endpoint, post_ids=post_ids, user_ids=user_ids, writes=writes)
     except Exception:
-        log.exception("Spend ledger write failed after a successful %s", endpoint)
+        # Without ledger deduplication, hold the full response cost for this UTC day.
+        amount = len(set(post_ids)) * PRICE_POST + len(set(user_ids)) * PRICE_USER + writes * PRICE_WRITE
+        _hold_charge(day, endpoint, amount)
+        log.exception("Spend ledger failed for %s, holding $%.6f", endpoint, amount)
 
 
 def _x_status(e: Exception) -> int:
@@ -709,7 +741,7 @@ def _extract_x_spend_ids(data: dict) -> tuple[list[str], list[str]]:
 def _settle_expanded_page(endpoint: str, data: dict) -> list[dict]:
     # The upstream response is billable even if normalization or caching fails.
     post_ids, user_ids = _extract_x_spend_ids(data)
-    record_spend(endpoint, post_ids=post_ids, user_ids=user_ids)
+    _settle_spend(endpoint, post_ids=post_ids, user_ids=user_ids)
     items = _normalize_x_payload(data)
     _tweet_cache_put_many(items)
     return items
@@ -770,7 +802,7 @@ def post_tweets(tweets: list[TweetPayload]) -> dict:
                 kwargs["quote_tweet_id"] = tweet.quote_tweet_id
 
             result = client.create_tweet(**kwargs)
-            _record_write("/post")
+            _settle_spend("/post", writes=1)
             previous_id = result.data["id"]
             posted += 1
             if not first_id:
@@ -840,6 +872,7 @@ def spend():
     cutoff_30d = (datetime.fromtimestamp(now_ts, tz=timezone.utc) - timedelta(days=29)).strftime("%Y-%m-%d")
 
     with get_cache_db() as db:
+        held_usd = _held_usd(db, today_day)
         today_rows = db.execute(
             """
             SELECT endpoint,
@@ -894,7 +927,7 @@ def spend():
     est_usd_today = round(est_usd_today, 6)
     cap_usd = round(DAILY_CAP_USD, 6)
     reserve_usd = round(ESSENTIAL_RESERVE_USD, 6)
-    remaining_usd = round(max(0.0, DAILY_CAP_USD - est_usd_today), 6)
+    remaining_usd = round(max(0.0, DAILY_CAP_USD - est_usd_today - held_usd), 6)
 
     today_summary = {
         "utc_day": today_day,
@@ -902,6 +935,7 @@ def spend():
         "users": users_today,
         "writes": writes_today,
         "est_usd": est_usd_today,
+        "held_usd": round(held_usd, 6),
         "cap_usd": cap_usd,
         "essential_reserve_usd": reserve_usd,
         "remaining_usd": remaining_usd,
@@ -969,7 +1003,7 @@ def status(live: bool = False):
         me = client.get_me()
         user_id = str(getattr(me.data, "id", X_USER_ID))
         username = getattr(me.data, "username", X_USERNAME)
-        record_spend("/status?live=1", user_ids=[user_id])
+        _settle_spend("/status?live=1", user_ids=[user_id])
         payload = {
             "ok": True,
             "username": username,
@@ -1046,7 +1080,7 @@ def like_tweet(tweet_id: str):
     check_budget(PRICE_WRITE, essential=True)
     try:
         get_v2_client().like(tweet_id, user_auth=True)
-        _record_write("/tweet/like")
+        _settle_spend("/tweet/like", writes=1)
         return {"ok": True}
     except HTTPException:
         raise
@@ -1062,7 +1096,7 @@ def unlike_tweet(tweet_id: str):
     check_budget(PRICE_WRITE, essential=True)
     try:
         get_v2_client().unlike(tweet_id, user_auth=True)
-        _record_write("/tweet/unlike")
+        _settle_spend("/tweet/unlike", writes=1)
         return {"ok": True}
     except HTTPException:
         raise
@@ -1078,7 +1112,7 @@ def retweet_tweet(tweet_id: str):
     check_budget(PRICE_WRITE, essential=True)
     try:
         get_v2_client().retweet(tweet_id, user_auth=True)
-        _record_write("/tweet/retweet")
+        _settle_spend("/tweet/retweet", writes=1)
         return {"ok": True}
     except HTTPException:
         raise
@@ -1094,7 +1128,7 @@ def unretweet_tweet(tweet_id: str):
     check_budget(PRICE_WRITE, essential=True)
     try:
         get_v2_client().unretweet(tweet_id, user_auth=True)
-        _record_write("/tweet/unretweet")
+        _settle_spend("/tweet/unretweet", writes=1)
         return {"ok": True}
     except HTTPException:
         raise
@@ -1111,7 +1145,7 @@ def delete_tweet(tweet_id: str):
     try:
         client = get_v2_client()
         client.delete_tweet(tweet_id)
-        _record_write("/tweet/delete")
+        _settle_spend("/tweet/delete", writes=1)
         _resp_cache_invalidate_own()
         log.info(f"Deleted tweet {tweet_id}")
         return {"ok": True, "deleted": tweet_id}
@@ -1297,7 +1331,7 @@ def tweets(
 
         response = client.get_users_tweets(X_USER_ID, **kwargs)
         data_rows = response.data or []
-        record_spend("/tweets", post_ids=[str(tw.id) for tw in data_rows], user_ids=())
+        _settle_spend("/tweets", post_ids=[str(tw.id) for tw in data_rows], user_ids=())
 
         meta = getattr(response, "meta", None) or {}
         profile = _cached_profile()
@@ -1479,7 +1513,7 @@ def timeline(
             }
 
         data_rows = response.data or []
-        record_spend(
+        _settle_spend(
             "/timeline",
             post_ids=[str(tw.id) for tw in data_rows],
             user_ids=list(authors.keys()),
@@ -1562,7 +1596,7 @@ def activity(count: int = 20, refresh: bool = False):
             }
 
         data_rows = response.data or []
-        record_spend(
+        _settle_spend(
             "/activity",
             post_ids=[str(tw.id) for tw in data_rows],
             user_ids=list(authors.keys()),
@@ -1641,7 +1675,7 @@ def search(q: str, count: int = 25, refresh: bool = False):
             }
 
         data_rows = response.data or []
-        record_spend(
+        _settle_spend(
             "/search",
             post_ids=[str(tw.id) for tw in data_rows],
             user_ids=list(authors.keys()),
@@ -1711,11 +1745,11 @@ def stats(refresh: bool = False):
                 exclude=["retweets"],
             )
         except Exception:
-            record_spend("/stats", user_ids=[user_id])  # get_me was already billed
+            _settle_spend("/stats", user_ids=[user_id])  # get_me was already billed
             raise
 
         data_rows = response.data or []
-        record_spend(
+        _settle_spend(
             "/stats",
             post_ids=[str(tw.id) for tw in data_rows],
             user_ids=[user_id],
@@ -1892,7 +1926,7 @@ def bookmarks(
 
         rows = data.get("data") or []
         post_ids = [tw["id"] for tw in rows if tw.get("id")]
-        record_spend("/bookmarks?minimal=1", post_ids=post_ids, user_ids=())
+        _settle_spend("/bookmarks?minimal=1", post_ids=post_ids, user_ids=())
 
         return {
             "bookmarks": [{"id": tw["id"], "created_at": tw.get("created_at")} for tw in rows],
