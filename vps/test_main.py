@@ -4,7 +4,7 @@ ZERO live X API calls: all network primitives (urllib.request.urlopen, requests.
 tweepy clients, and _oauth2_api_request) are blocked/mocked and all SQLite state lives in tmp_path.
 
 Run:
-    cd vps && uv run --with-requirements requirements.txt --with pytest --with httpx pytest test_main.py tests/
+    cd vps && uv run --with-requirements requirements.txt --with pytest --with httpx pytest test_main.py test_reliability.py tests/
 """
 
 import hashlib
@@ -355,6 +355,7 @@ def env(tmp_path, monkeypatch):
             return _sample_x_tweet_payload(ids, missing_ids=missing_ids)
         raise AssertionError(f"Unexpected OAuth2 URL: {url}")
 
+    real_oauth2_request = main._oauth2_api_request
     monkeypatch.setattr(main, "_oauth2_api_request", fake_oauth2)
 
     client = TestClient(main.app)
@@ -363,6 +364,7 @@ def env(tmp_path, monkeypatch):
         client=client,
         tweepy=fake_tweepy,
         oauth2_calls=oauth2_calls,
+        real_oauth2_request=real_oauth2_request,
         missing_ids=missing_ids,
         clock=clock,
         tmp_path=tmp_path,
