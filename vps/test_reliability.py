@@ -95,10 +95,9 @@ def test_failed_call_releases_its_reservation(env, monkeypatch):
 
 
 def test_second_chunk_does_not_count_its_own_reservation_twice(env, monkeypatch):
-    # 101 ids make two hydrate chunks. The cap fits exactly the first chunk's
-    # estimate plus the second's, which is all one request may need.
+    # The first page reserves the whole cap. Its actual charge leaves room for page two.
     main = env.main
-    monkeypatch.setattr(main, "DAILY_CAP_USD", 101 * (main.PRICE_POST + main.PRICE_USER))
+    monkeypatch.setattr(main, "DAILY_CAP_USD", 100 * main.HYDRATE_MAX_USD_PER_ID)
     ids = [str(i) for i in range(1000, 1101)]
     r = env.client.post("/tweets/hydrate", json={"ids": ids}, headers=auth_headers())
     assert r.status_code == 200

@@ -626,6 +626,19 @@ HYDRATE_EXPANSIONS = (
     "author_id,attachments.media_keys,referenced_tweets.id,"
     "referenced_tweets.id.author_id,referenced_tweets.id.attachments.media_keys"
 )
+# One primary and one direct reference per kind (replied_to, quoted, retweeted),
+# each with a distinct author. Media carries no charge in our ledger.
+HYDRATE_MAX_USD_PER_ID = 4 * (PRICE_POST + PRICE_USER)
+
+
+def _reserve_expanded_page(limit: int) -> int:
+    """Keep expanded pages usable even when a full page exceeds the daily cap."""
+    remaining = check_budget(0, essential=True)["remaining_usd"]
+    affordable = math.floor((remaining + 1e-9) / HYDRATE_MAX_USD_PER_ID)
+    size = min(limit, max(1, affordable))
+    # Recheck under the budget lock in case another request reserved funds.
+    check_budget(size * HYDRATE_MAX_USD_PER_ID, essential=True)
+    return size
 
 
 def _normalize_x_payload(data: dict) -> list[dict]:
@@ -691,6 +704,15 @@ def _extract_x_spend_ids(data: dict) -> tuple[list[str], list[str]]:
     post_ids += [tw["id"] for tw in (includes.get("tweets") or []) if tw.get("id")]
     user_ids = [u["id"] for u in (includes.get("users") or []) if u.get("id")]
     return post_ids, user_ids
+
+
+def _settle_expanded_page(endpoint: str, data: dict) -> list[dict]:
+    # The upstream response is billable even if normalization or caching fails.
+    post_ids, user_ids = _extract_x_spend_ids(data)
+    record_spend(endpoint, post_ids=post_ids, user_ids=user_ids)
+    items = _normalize_x_payload(data)
+    _tweet_cache_put_many(items)
+    return items
 
 
 def _tweepy_note_tweet(tweet) -> Optional[dict]:
@@ -1366,9 +1388,11 @@ def hydrate_tweets(req: HydrateRequest):
     to_fetch = [tid for tid in ordered_ids if tid not in found]
 
     fetched_count = 0
-    for i in range(0, len(to_fetch), 100):
-        chunk = to_fetch[i : i + 100]
-        check_budget(len(chunk) * (PRICE_POST + PRICE_USER), essential=True)
+    i = 0
+    while i < len(to_fetch):
+        size = _reserve_expanded_page(min(100, len(to_fetch) - i))
+        chunk = to_fetch[i : i + size]
+        i += size
 
         query = {
             "ids": ",".join(chunk),
@@ -1386,12 +1410,7 @@ def hydrate_tweets(req: HydrateRequest):
             log.error(f"Hydrate failed: {e.code} {body}")
             raise HTTPException(e.code, f"X API error: {body}")
 
-        normalized = _normalize_x_payload(data)
-        _tweet_cache_put_many(normalized)
-
-        post_ids, user_ids = _extract_x_spend_ids(data)
-        record_spend("/tweets/hydrate", post_ids=post_ids, user_ids=user_ids)
-
+        normalized = _settle_expanded_page("/tweets/hydrate", data)
         for tw in normalized:
             found[tw["id"]] = tw
         fetched_count += len(normalized)
@@ -1881,7 +1900,7 @@ def bookmarks(
             "minimal": True,
         }
 
-    check_budget(clamped * (PRICE_POST + PRICE_USER), essential=True)
+    clamped = _reserve_expanded_page(clamped)
     query = {
         "max_results": clamped,
         "tweet.fields": HYDRATE_TWEET_FIELDS,
@@ -1900,11 +1919,7 @@ def bookmarks(
         log.error(f"Bookmarks failed: {e.code} {body}")
         raise HTTPException(e.code, f"X API error: {body}")
 
-    items = _normalize_x_payload(data)
-    _tweet_cache_put_many(items)
-
-    post_ids, user_ids = _extract_x_spend_ids(data)
-    record_spend("/bookmarks", post_ids=post_ids, user_ids=user_ids)
+    items = _settle_expanded_page("/bookmarks", data)
 
     return {
         "bookmarks": items,
