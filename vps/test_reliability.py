@@ -222,6 +222,36 @@ def test_missed_job_is_marked_failed(env):
     assert "not posted" in item["error"]
 
 
+def test_claimed_job_rejects_cancellation_and_duplicate_worker(env):
+    sid = schedule(env, "2099-01-01T09:00:00Z").json()["id"]
+    job = env.main.scheduler.get_job(f"xvp_{sid}")
+    inside, release = threading.Event(), threading.Event()
+    calls = []
+
+    def paused_write(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            inside.set()
+            assert release.wait(5)
+        return SimpleNamespace(data={"id": "1"})
+
+    env.tweepy.create_tweet = paused_write
+    worker = threading.Thread(target=job.func, args=job.args)
+    worker.start()
+    try:
+        assert inside.wait(5)
+        response = env.client.delete(f"/queue/{sid}", headers=auth_headers())
+        assert response.status_code == 400
+        assert queue(env)[0]["status"] == "posting"
+        job.func(*job.args)
+    finally:
+        release.set()
+        worker.join(5)
+    assert not worker.is_alive()
+    assert len(calls) == 1
+    assert queue(env)[0]["status"] == "posted"
+
+
 def test_cancelled_or_finished_schedule_is_never_posted(env):
     calls = writer(env, "1", "2")
     sid = schedule(env, "2099-01-01T09:00:00Z").json()["id"]
@@ -233,7 +263,7 @@ def test_cancelled_or_finished_schedule_is_never_posted(env):
     assert queue(env)[0]["status"] == "posted"
 
     other = schedule(env, "2099-01-02T09:00:00Z").json()["id"]
-    env.client.delete(f"/queue/{other}", headers=auth_headers())
+    assert env.client.delete(f"/queue/{other}", headers=auth_headers()).status_code == 200
     env.main.execute_scheduled_post(other, tweets)
     assert len(calls) == 1
 

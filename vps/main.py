@@ -774,8 +774,12 @@ def post_tweets(tweets: list[TweetPayload]) -> dict:
 def execute_scheduled_post(schedule_id: str, tweets_json: str):
     """Called by APScheduler to execute a scheduled post."""
     with get_db() as db:
-        row = db.execute("SELECT status FROM schedule WHERE id=?", (schedule_id,)).fetchone()
-    if row is None or row["status"] != "pending":
+        claimed = db.execute(
+            "UPDATE schedule SET status='posting' WHERE id=? AND status='pending'",
+            (schedule_id,),
+        ).rowcount
+    # Commit the claim before any external side effect. Never retry an uncertain send.
+    if claimed != 1:
         log.warning(f"Scheduled post {schedule_id} is not pending, not posting")
         return
 
@@ -786,7 +790,7 @@ def execute_scheduled_post(schedule_id: str, tweets_json: str):
 
         with get_db() as db:
             db.execute(
-                "UPDATE schedule SET status='posted', posted_at=?, tweet_url=? WHERE id=?",
+                "UPDATE schedule SET status='posted', posted_at=?, tweet_url=? WHERE id=? AND status='posting'",
                 (datetime.now(timezone.utc).isoformat(), result["url"], schedule_id),
             )
         log.info(f"Scheduled post {schedule_id} completed: {result['url']}")
@@ -794,7 +798,7 @@ def execute_scheduled_post(schedule_id: str, tweets_json: str):
         log.error(f"Scheduled post {schedule_id} failed: {e}")
         with get_db() as db:
             db.execute(
-                "UPDATE schedule SET status='failed', error=? WHERE id=?",
+                "UPDATE schedule SET status='failed', error=? WHERE id=? AND status='posting'",
                 (str(e), schedule_id),
             )
 
@@ -1151,13 +1155,15 @@ def queue():
 def cancel_scheduled(schedule_id: str):
     """Cancel a pending scheduled post."""
     with get_db() as db:
-        row = db.execute("SELECT status FROM schedule WHERE id=?", (schedule_id,)).fetchone()
-        if not row:
-            raise HTTPException(404, "Not found")
-        if row["status"] != "pending":
+        cancelled = db.execute(
+            "UPDATE schedule SET status='cancelled' WHERE id=? AND status='pending'",
+            (schedule_id,),
+        ).rowcount
+        if cancelled != 1:
+            row = db.execute("SELECT status FROM schedule WHERE id=?", (schedule_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, "Not found")
             raise HTTPException(400, f"Cannot cancel: status is {row['status']}")
-
-        db.execute("UPDATE schedule SET status='cancelled' WHERE id=?", (schedule_id,))
 
     # Remove APScheduler job
     try:

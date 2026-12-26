@@ -2218,11 +2218,15 @@
 
   async function cancelScheduled(id) {
     try {
-      await fetch(`${API}/queue/${id}`, { method: 'DELETE' });
-      loadQueue();
+      const res = await fetch(`${API}/queue/${id}`, { method: 'DELETE' });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) throw new Error(data?.error || data?.detail || `HTTP ${res.status}`);
+      if (data?.ok !== true) throw new Error('Cancellation not confirmed');
       toast('Cancelled');
     } catch (e) {
       toast('Error: ' + e.message, true);
+    } finally {
+      loadQueue();
     }
   }
 
