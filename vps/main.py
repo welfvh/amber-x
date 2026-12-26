@@ -14,6 +14,8 @@ import sqlite3
 import logging
 import hashlib
 import base64
+import functools
+import math
 import secrets
 import threading
 import urllib.parse
@@ -28,6 +30,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 import tweepy
+from apscheduler.events import EVENT_JOB_MISSED
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
 
@@ -54,8 +57,24 @@ PRICE_POST = 0.005
 PRICE_USER = 0.010
 PRICE_WRITE = 0.015
 
-DAILY_CAP_USD = float(os.environ.get("XVP_DAILY_CAP_USD", "2.00"))
-ESSENTIAL_RESERVE_USD = float(os.environ.get("XVP_ESSENTIAL_RESERVE_USD", "0.50"))
+
+def _env_usd(name: str, default: float) -> float:
+    """A spend limit from the environment. Anything but a finite, non-negative
+    number falls back to the default: "nan" or "inf" would disable the cap."""
+    try:
+        value = float(os.environ.get(name, default))
+    except ValueError:
+        value = math.nan
+    if math.isfinite(value) and value >= 0:
+        return value
+    logging.getLogger("x-vibepoastry").error("%s is not a usable amount, using %s", name, default)
+    return default
+
+
+DAILY_CAP_USD = _env_usd("XVP_DAILY_CAP_USD", 2.00)
+ESSENTIAL_RESERVE_USD = _env_usd("XVP_ESSENTIAL_RESERVE_USD", 0.50)
+X_TIMEOUT_S = 30  # urllib calls to X have no timeout of their own
+SCHEDULE_GRACE_S = 3600  # a scheduled post may run this late (restart, busy pool)
 
 STATUS_LIVE_TTL_S = 600   # 10 min
 TWEETS_TTL_S = 900        # 15 min
@@ -143,16 +162,25 @@ def _load_oauth2_tokens() -> dict | None:
     """Load stored OAuth 2.0 tokens from disk."""
     if OAUTH2_TOKEN_FILE.exists():
         try:
-            return json.loads(OAUTH2_TOKEN_FILE.read_text())
+            tokens = json.loads(OAUTH2_TOKEN_FILE.read_text())
         except Exception:
             return None
+        if isinstance(tokens, dict) and tokens.get("access_token"):
+            return tokens
     return None
 
 
 def _save_oauth2_tokens(tokens: dict):
     """Persist OAuth 2.0 tokens to disk."""
     tokens["saved_at"] = datetime.now(timezone.utc).isoformat()
-    OAUTH2_TOKEN_FILE.write_text(json.dumps(tokens, indent=2))
+    # Atomic: a crash mid-write must not destroy the only refresh token.
+    tmp = OAUTH2_TOKEN_FILE.with_name(OAUTH2_TOKEN_FILE.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(json.dumps(tokens, indent=2))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, OAUTH2_TOKEN_FILE)
     log.info("OAuth 2.0 tokens saved")
 
 
@@ -177,10 +205,26 @@ def _refresh_oauth2_token(refresh_token: str) -> dict:
             "Authorization": f"Basic {credentials}",
         },
     )
-    resp = urllib.request.urlopen(req)
+    resp = urllib.request.urlopen(req, timeout=X_TIMEOUT_S)
     tokens = json.loads(resp.read())
+    if not isinstance(tokens, dict) or not tokens.get("access_token"):
+        raise ValueError("token refresh returned no access_token")
+    # X may answer without a new refresh token: keep the one we have.
+    tokens.setdefault("refresh_token", refresh_token)
     _save_oauth2_tokens(tokens)
     return tokens
+
+
+# X rotates refresh tokens, so two threads must not spend the same one.
+_refresh_lock = threading.Lock()
+
+
+def _refresh_once(stale: dict) -> dict:
+    with _refresh_lock:
+        current = _load_oauth2_tokens()
+        if current and current["access_token"] != stale["access_token"]:
+            return current  # another request already refreshed
+        return _refresh_oauth2_token(stale["refresh_token"])
 
 
 def get_oauth2_access_token() -> str:
@@ -197,20 +241,24 @@ def _oauth2_api_request(url: str) -> dict:
     if not tokens:
         raise HTTPException(401, "OAuth 2.0 not authorized. Call /auth/init first.")
 
-    # First attempt with current access token
-    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {tokens['access_token']}"})
-    try:
-        resp = urllib.request.urlopen(req)
+    def fetch(access_token: str) -> dict:
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {access_token}"})
+        resp = urllib.request.urlopen(req, timeout=X_TIMEOUT_S)
         return json.loads(resp.read())
-    except urllib.error.HTTPError as e:
-        if e.code == 401 and "refresh_token" in tokens:
-            # Token expired — refresh and retry
+
+    try:
+        try:
+            return fetch(tokens["access_token"])
+        except urllib.error.HTTPError as e:
+            if e.code != 401 or "refresh_token" not in tokens:
+                raise
             log.info("OAuth 2.0 token expired, refreshing...")
-            new_tokens = _refresh_oauth2_token(tokens["refresh_token"])
-            req2 = urllib.request.Request(url, headers={"Authorization": f"Bearer {new_tokens['access_token']}"})
-            resp2 = urllib.request.urlopen(req2)
-            return json.loads(resp2.read())
-        raise
+            return fetch(_refresh_once(tokens)["access_token"])
+    except urllib.error.HTTPError:
+        raise  # callers pass X's status on
+    except (OSError, ValueError) as e:
+        log.error(f"X API unreachable or unreadable: {e!r}")
+        raise HTTPException(502, "X API unreachable or returned an unreadable answer")
 
 
 # ── SQLite: schedule queue ────────────────────────────────────
@@ -319,6 +367,30 @@ def _today_spent_usd(utc_day: Optional[str] = None) -> float:
     return float(row["total"]) if row else 0.0
 
 
+# Estimates of calls that passed check_budget and have not finished, per thread.
+# Without them, parallel requests all see the same spend and pass the cap together.
+_reserved: dict[int, float] = {}
+_budget_scope = threading.local()
+
+
+def budgeted(fn):
+    """Holds what fn's check_budget call reserved until fn returns or raises."""
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        outer = getattr(_budget_scope, "active", False)
+        _budget_scope.active = True
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _budget_scope.active = outer
+            if not outer:
+                with _cache_lock:
+                    _reserved.pop(threading.get_ident(), None)
+
+    return wrapper
+
+
 def check_budget(estimated_usd: float, essential: bool = False) -> dict:
     """Enforce daily UTC spend cap before making an upstream X API call.
 
@@ -328,7 +400,9 @@ def check_budget(estimated_usd: float, essential: bool = False) -> dict:
     fall below ESSENTIAL_RESERVE_USD.
     """
     with _cache_lock:
-        spent = _today_spent_usd()
+        # A later check in the same request replaces its earlier reservation.
+        _reserved.pop(threading.get_ident(), None)
+        spent = _today_spent_usd() + sum(_reserved.values())
         cap = DAILY_CAP_USD
         reserve = ESSENTIAL_RESERVE_USD
         limit = cap if essential else max(0.0, cap - reserve)
@@ -347,6 +421,8 @@ def check_budget(estimated_usd: float, essential: bool = False) -> dict:
                     "remaining_usd": round(remaining, 6),
                 },
             )
+        if getattr(_budget_scope, "active", False):
+            _reserved[threading.get_ident()] = estimated_usd
         return {"spent_usd": round(spent, 6), "remaining_usd": round(remaining, 6)}
 
 
@@ -400,6 +476,20 @@ def record_spend(
     }
 
 
+def _record_write(endpoint: str) -> None:
+    """record_spend for a write X already accepted. A ledger failure must not
+    turn that success into an error: the caller would retry and write twice."""
+    try:
+        record_spend(endpoint, writes=1)
+    except Exception:
+        log.exception("Spend ledger write failed after a successful %s", endpoint)
+
+
+def _x_status(e: Exception) -> int:
+    """X's rate limit stays a 429 so callers back off; anything else is a 500."""
+    return 429 if isinstance(e, tweepy.TooManyRequests) else 500
+
+
 def _resp_cache_get(cache_key: str, ttl_s: float) -> Optional[dict]:
     with get_cache_db() as db:
         row = db.execute(
@@ -427,9 +517,13 @@ def _resp_cache_set(cache_key: str, payload: dict) -> None:
 
 
 def _resp_cache_invalidate_own() -> None:
-    """Drop cached own-tweet and stats views after publishing a new post."""
-    with _cache_lock, get_cache_db() as db:
-        db.execute("DELETE FROM resp_cache WHERE cache_key = 'stats' OR cache_key LIKE 'tweets:%'")
+    """Drop cached own-tweet and stats views after publishing or deleting a post.
+    Runs after the write succeeded, so it must not raise."""
+    try:
+        with _cache_lock, get_cache_db() as db:
+            db.execute("DELETE FROM resp_cache WHERE cache_key = 'stats' OR cache_key LIKE 'tweets:%'")
+    except Exception:
+        log.exception("Response cache invalidation failed")
 
 
 def _tweet_cache_get_many(tweet_ids: list[str]) -> dict[str, dict]:
@@ -481,7 +575,20 @@ def _cached_profile() -> dict:
 scheduler = BackgroundScheduler(
     jobstores={"default": SQLAlchemyJobStore(url=f"sqlite:///{DB_PATH}")},
 )
-scheduler.start()
+
+
+def _on_job_missed(event):
+    """A job past its grace time is dropped: say so instead of staying 'pending'."""
+    if event.job_id.startswith("xvp_"):
+        with get_db() as db:
+            db.execute(
+                "UPDATE schedule SET status='failed', error=? WHERE id=? AND status='pending'",
+                ("missed: the service could not run it in time; not posted", event.job_id[4:]),
+            )
+
+
+scheduler.add_listener(_on_job_missed, EVENT_JOB_MISSED)
+# Started at the end of this module: stored jobs refer to functions defined below.
 
 # ── models ───────────────────────────────────────────────────
 
@@ -607,6 +714,7 @@ def _iso_dt(value) -> Optional[str]:
     return str(value)
 
 
+@budgeted
 def post_tweets(tweets: list[TweetPayload]) -> dict:
     """Post a tweet or thread via tweepy. Returns {url, id}."""
     check_budget(len(tweets) * PRICE_WRITE, essential=True)
@@ -615,33 +723,47 @@ def post_tweets(tweets: list[TweetPayload]) -> dict:
 
     previous_id = None
     first_id = None
+    posted = 0
 
-    for tweet in tweets:
-        media_ids = []
-        if tweet.media_paths:
-            for path in tweet.media_paths:
-                if os.path.exists(path):
-                    if api is None:
-                        api = get_v1_api()
-                    media = api.media_upload(path)
-                    media_ids.append(media.media_id)
-                    log.info(f"Uploaded media: {path} -> {media.media_id}")
+    try:
+        for tweet in tweets:
+            media_ids = []
+            if tweet.media_paths:
+                for path in tweet.media_paths:
+                    if os.path.exists(path):
+                        if api is None:
+                            api = get_v1_api()
+                        media = api.media_upload(path)
+                        media_ids.append(media.media_id)
+                        log.info(f"Uploaded media: {path} -> {media.media_id}")
 
-        kwargs = {"text": tweet.text or " "}
-        if media_ids:
-            kwargs["media_ids"] = media_ids
-        if previous_id:
-            kwargs["in_reply_to_tweet_id"] = previous_id
-        elif tweet.in_reply_to_tweet_id:
-            kwargs["in_reply_to_tweet_id"] = tweet.in_reply_to_tweet_id
-        if tweet.quote_tweet_id:
-            kwargs["quote_tweet_id"] = tweet.quote_tweet_id
+            kwargs = {"text": tweet.text or " "}
+            if media_ids:
+                kwargs["media_ids"] = media_ids
+            if previous_id:
+                kwargs["in_reply_to_tweet_id"] = previous_id
+            elif tweet.in_reply_to_tweet_id:
+                kwargs["in_reply_to_tweet_id"] = tweet.in_reply_to_tweet_id
+            if tweet.quote_tweet_id:
+                kwargs["quote_tweet_id"] = tweet.quote_tweet_id
 
-        result = client.create_tweet(**kwargs)
-        record_spend("/post", writes=1)
-        previous_id = result.data["id"]
-        if not first_id:
-            first_id = previous_id
+            result = client.create_tweet(**kwargs)
+            _record_write("/post")
+            previous_id = result.data["id"]
+            posted += 1
+            if not first_id:
+                first_id = previous_id
+    except Exception as e:
+        if not posted:
+            raise
+        # Part of the thread is public. Name it, so nobody reposts the whole thread.
+        _resp_cache_invalidate_own()
+        raise HTTPException(
+            _x_status(e),
+            f"Thread partially posted ({posted} of {len(tweets)}): "
+            f"https://x.com/{X_USERNAME}/status/{first_id} . "
+            f"Do not repost the whole thread. Cause: {e}",
+        )
 
     _resp_cache_invalidate_own()
     url = f"https://x.com/{X_USERNAME}/status/{first_id}"
@@ -651,6 +773,12 @@ def post_tweets(tweets: list[TweetPayload]) -> dict:
 
 def execute_scheduled_post(schedule_id: str, tweets_json: str):
     """Called by APScheduler to execute a scheduled post."""
+    with get_db() as db:
+        row = db.execute("SELECT status FROM schedule WHERE id=?", (schedule_id,)).fetchone()
+    if row is None or row["status"] != "pending":
+        log.warning(f"Scheduled post {schedule_id} is not pending, not posting")
+        return
+
     try:
         tweets_data = json.loads(tweets_json)
         tweets = [TweetPayload(**t) for t in tweets_data]
@@ -776,6 +904,7 @@ def spend():
 
 
 @app.get("/status")
+@budgeted
 def status(live: bool = False):
     """Check proxy readiness.
 
@@ -878,80 +1007,85 @@ def post(req: PostRequest):
         raise
     except Exception as e:
         log.error(f"Post failed: {e}")
-        raise HTTPException(500, str(e))
+        raise HTTPException(_x_status(e), str(e))
     finally:
         with _post_lock:
             _posts_in_flight.discard(content_key)
 
 
 @app.post("/tweet/{tweet_id}/like")
+@budgeted
 def like_tweet(tweet_id: str):
     """Like a tweet as @_welf."""
     check_budget(PRICE_WRITE, essential=True)
     try:
         get_v2_client().like(tweet_id, user_auth=True)
-        record_spend("/tweet/like", writes=1)
+        _record_write("/tweet/like")
         return {"ok": True}
     except HTTPException:
         raise
     except Exception as e:
         log.error(f"Like failed for {tweet_id}: {e}")
-        raise HTTPException(500, str(e))
+        raise HTTPException(_x_status(e), str(e))
 
 
 @app.delete("/tweet/{tweet_id}/like")
+@budgeted
 def unlike_tweet(tweet_id: str):
     """Remove a like."""
     check_budget(PRICE_WRITE, essential=True)
     try:
         get_v2_client().unlike(tweet_id, user_auth=True)
-        record_spend("/tweet/unlike", writes=1)
+        _record_write("/tweet/unlike")
         return {"ok": True}
     except HTTPException:
         raise
     except Exception as e:
         log.error(f"Unlike failed for {tweet_id}: {e}")
-        raise HTTPException(500, str(e))
+        raise HTTPException(_x_status(e), str(e))
 
 
 @app.post("/tweet/{tweet_id}/retweet")
+@budgeted
 def retweet_tweet(tweet_id: str):
     """Repost a tweet as @_welf."""
     check_budget(PRICE_WRITE, essential=True)
     try:
         get_v2_client().retweet(tweet_id, user_auth=True)
-        record_spend("/tweet/retweet", writes=1)
+        _record_write("/tweet/retweet")
         return {"ok": True}
     except HTTPException:
         raise
     except Exception as e:
         log.error(f"Retweet failed for {tweet_id}: {e}")
-        raise HTTPException(500, str(e))
+        raise HTTPException(_x_status(e), str(e))
 
 
 @app.delete("/tweet/{tweet_id}/retweet")
+@budgeted
 def unretweet_tweet(tweet_id: str):
     """Undo a repost."""
     check_budget(PRICE_WRITE, essential=True)
     try:
         get_v2_client().unretweet(tweet_id, user_auth=True)
-        record_spend("/tweet/unretweet", writes=1)
+        _record_write("/tweet/unretweet")
         return {"ok": True}
     except HTTPException:
         raise
     except Exception as e:
         log.error(f"Unretweet failed for {tweet_id}: {e}")
-        raise HTTPException(500, str(e))
+        raise HTTPException(_x_status(e), str(e))
 
 
 @app.delete("/tweet/{tweet_id}")
+@budgeted
 def delete_tweet(tweet_id: str):
     """Delete a tweet by ID."""
     check_budget(PRICE_WRITE, essential=True)
     try:
         client = get_v2_client()
         client.delete_tweet(tweet_id)
-        record_spend("/tweet/delete", writes=1)
+        _record_write("/tweet/delete")
         _resp_cache_invalidate_own()
         log.info(f"Deleted tweet {tweet_id}")
         return {"ok": True, "deleted": tweet_id}
@@ -959,7 +1093,7 @@ def delete_tweet(tweet_id: str):
         raise
     except Exception as e:
         log.error(f"Delete failed: {e}")
-        raise HTTPException(500, str(e))
+        raise HTTPException(_x_status(e), str(e))
 
 
 @app.post("/schedule")
@@ -969,7 +1103,12 @@ def schedule(req: ScheduleRequest):
         raise HTTPException(400, "No tweets provided")
 
     schedule_id = uuid.uuid4().hex[:12]
-    scheduled_dt = datetime.fromisoformat(req.scheduled_at)
+    try:
+        scheduled_dt = datetime.fromisoformat(req.scheduled_at)
+    except ValueError:
+        raise HTTPException(400, "scheduled_at must be an ISO 8601 datetime")
+    if scheduled_dt.tzinfo is None:
+        raise HTTPException(400, "scheduled_at needs a timezone, e.g. 2027-01-01T09:00:00Z")
 
     if scheduled_dt <= datetime.now(timezone.utc):
         raise HTTPException(400, "Scheduled time must be in the future")
@@ -991,6 +1130,7 @@ def schedule(req: ScheduleRequest):
         args=[schedule_id, tweets_json],
         id=f"xvp_{schedule_id}",
         replace_existing=True,
+        misfire_grace_time=SCHEDULE_GRACE_S,
     )
 
     log.info(f"Scheduled post {schedule_id} for {req.scheduled_at}")
@@ -1074,6 +1214,7 @@ MEDIA_FIELDS = ["url", "preview_image_url", "type", "alt_text"]
 
 
 @app.get("/tweets")
+@budgeted
 def tweets(
     count: int = 20,
     since_id: Optional[str] = None,
@@ -1191,10 +1332,11 @@ def tweets(
         raise
     except Exception as e:
         log.error(f"Tweets fetch failed: {e}")
-        raise HTTPException(500, str(e))
+        raise HTTPException(_x_status(e), str(e))
 
 
 @app.post("/tweets/hydrate")
+@budgeted
 def hydrate_tweets(req: HydrateRequest):
     """Hydrate tweets by ID with permanent SQLite caching in tweet_cache."""
     if len(req.ids) > 500:
@@ -1259,6 +1401,7 @@ def hydrate_tweets(req: HydrateRequest):
 
 
 @app.get("/timeline")
+@budgeted
 def timeline(
     request: Request,
     max_items: int = Query(100, alias="max"),
@@ -1355,10 +1498,11 @@ def timeline(
         raise
     except Exception as e:
         log.error(f"Timeline fetch failed: {e}")
-        raise HTTPException(500, str(e))
+        raise HTTPException(_x_status(e), str(e))
 
 
 @app.get("/activity")
+@budgeted
 def activity(count: int = 20, refresh: bool = False):
     """Get recent mentions and replies (cached 15 min, ZERO get_me() calls)."""
     max_results = max(5, min(count, 100))
@@ -1433,10 +1577,11 @@ def activity(count: int = 20, refresh: bool = False):
         raise
     except Exception as e:
         log.error(f"Activity fetch failed: {e}")
-        raise HTTPException(500, str(e))
+        raise HTTPException(_x_status(e), str(e))
 
 
 @app.get("/search")
+@budgeted
 def search(q: str, count: int = 25, refresh: bool = False):
     """Recent tweet search (last 7 days) for the keyword-curated topical feed (cached 15 min)."""
     max_results = max(10, min(count, 100))
@@ -1512,10 +1657,11 @@ def search(q: str, count: int = 25, refresh: bool = False):
         raise
     except Exception as e:
         log.error(f"Search failed: {e}")
-        raise HTTPException(500, str(e))
+        raise HTTPException(_x_status(e), str(e))
 
 
 @app.get("/stats")
+@budgeted
 def stats(refresh: bool = False):
     """Profile stats + aggregate tweet metrics (cached 30 min)."""
     if not refresh:
@@ -1532,12 +1678,16 @@ def stats(refresh: bool = False):
 
         # Fetch last 20 tweets for aggregate metrics
         user_id = str(getattr(me.data, "id", X_USER_ID))
-        response = client.get_users_tweets(
-            user_id,
-            max_results=20,
-            tweet_fields=["public_metrics"],
-            exclude=["retweets"],
-        )
+        try:
+            response = client.get_users_tweets(
+                user_id,
+                max_results=20,
+                tweet_fields=["public_metrics"],
+                exclude=["retweets"],
+            )
+        except Exception:
+            record_spend("/stats", user_ids=[user_id])  # get_me was already billed
+            raise
 
         data_rows = response.data or []
         record_spend(
@@ -1582,7 +1732,7 @@ def stats(refresh: bool = False):
         raise
     except Exception as e:
         log.error(f"Stats fetch failed: {e}")
-        raise HTTPException(500, str(e))
+        raise HTTPException(_x_status(e), str(e))
 
 
 # ── OAuth 2.0 PKCE auth routes ───────────────────────────────
@@ -1655,7 +1805,7 @@ def auth_callback(code: str = "", state: str = "", error: str = ""):
     )
 
     try:
-        resp = urllib.request.urlopen(req)
+        resp = urllib.request.urlopen(req, timeout=X_TIMEOUT_S)
         tokens = json.loads(resp.read())
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", errors="replace")
@@ -1685,6 +1835,7 @@ def auth_status():
 
 
 @app.get("/bookmarks")
+@budgeted
 def bookmarks(
     max_results: int = 100,
     pagination_token: str | None = None,
@@ -1754,6 +1905,8 @@ def bookmarks(
         "next_token": (data.get("meta") or {}).get("next_token"),
     }
 
+
+scheduler.start()
 
 if __name__ == "__main__":
     import uvicorn
